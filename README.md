@@ -16,6 +16,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/66789x/ModelDock/releases/download/v1.6.0/ModelDock-1.6.0-win-x64.zip"><img src="docs/images/download-windows.svg" width="308" alt="下载 Windows x64 完整包"></a><br>
+  <sub>v1.6.0　·　73.1 MiB　·　解压即用，自带 .NET 运行时</sub>
+</p>
+
+<p align="center">
+  <a href="https://github.com/66789x/ModelDock/releases/tag/v1.6.0">版本介绍与升级包</a> ・
   <a href="#快速开始">快速开始</a> ・
   <a href="#引擎与模型">引擎与模型</a> ・
   <a href="使用说明.md">使用手册</a> ・
@@ -28,7 +34,16 @@
 
 ## 快速开始
 
-仓库提供源码。准备一台 **Windows x64** 电脑，安装 Git 和 PowerShell 7。在可写目录中打开 PowerShell，执行以下命令。
+**首次使用**　[下载 Windows x64 完整包](https://github.com/66789x/ModelDock/releases/download/v1.6.0/ModelDock-1.6.0-win-x64.zip)，全部解压到可写目录。保留 `ModelDock.exe` 和同级的 `程序` 文件夹，双击 `ModelDock.exe` 启动。
+
+**已有便携版**　先从托盘菜单选择「直接退出」，备份 `数据` 文件夹，再按 [升级说明](https://github.com/66789x/ModelDock/releases/tag/v1.6.0) 覆盖程序文件。
+
+> 完整包自带 .NET 运行时。模型权重、推理引擎和显卡驱动需要另外准备。GitHub 自动生成的 Source code 压缩包供开发者使用。
+
+<details>
+<summary>开发者选项 · 从源码构建</summary>
+
+准备 Windows x64、Git 和 PowerShell 7。在可写目录中打开 PowerShell，执行以下命令。
 
 ```powershell
 git clone https://github.com/66789x/ModelDock.git
@@ -37,7 +52,11 @@ pwsh -NoProfile -File .\源码\构建.ps1 -Publish -WithRuntime
 .\构建\便携版\ModelDock.exe
 ```
 
-首次构建会下载并校验项目专用的 .NET 10 SDK，保存在 `构建` 目录。生成的便携版自带运行时。**模型权重、推理引擎和显卡驱动需要另外准备。**
+首次构建会下载并校验项目专用的 .NET 10 SDK，保存在 `构建` 目录。详见[构建与测试](docs/development.md)。
+
+</details>
+
+### 第一次运行模型
 
 1. **添加模型**　打开「模型仓库」，点「添加目录」扫描已有模型，或点「导入文件」选择单个模型。没有模型时可以使用「在线搜索」。
 2. **选择引擎**　在「引擎管理」安装匹配的版本。已有引擎可在「本机版本」中更改目录，保留现有文件。
