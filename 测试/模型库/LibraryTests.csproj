@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup>
+  <TargetFramework>net10.0-windows</TargetFramework>
+  <UseWPF>true</UseWPF>
+  <OutputType>Exe</OutputType>
+  <Nullable>enable</Nullable>
+  <UseSharedCompilation>false</UseSharedCompilation>
+  <NuGetAudit>false</NuGetAudit>
+</PropertyGroup>
+<ItemGroup>
+  <Compile Include="..\..\源码\Contracts.cs" />
+  <Compile Include="..\..\源码\Library\*.cs" />
+  <Page Include="..\..\源码\Theme.xaml" Link="Theme.xaml" />
+  <Page Include="..\..\源码\MenuTheme.xaml" Link="MenuTheme.xaml" />
+</ItemGroup>
+</Project>

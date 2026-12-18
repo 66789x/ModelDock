@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup>
+  <TargetFramework>net10.0-windows</TargetFramework>
+  <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  <OutputType>WinExe</OutputType>
+  <StartupObject>ModelDock.Program</StartupObject>
+  <Nullable>enable</Nullable>
+  <!-- WPF owns DPI settings. Windows Forms is used only for the tray icon. -->
+  <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  <UseWPF>true</UseWPF>
+  <UseWindowsForms>true</UseWindowsForms>
+  <ApplicationManifest>app.manifest</ApplicationManifest>
+  <ApplicationIcon>ModelDock.ico</ApplicationIcon>
+  <Version>1.6.0</Version>
+  <DefineConstants Condition="'$(IntegrationTests)'=='true'">$(DefineConstants);INTEGRATION_TESTS</DefineConstants>
+  <DebugType>none</DebugType>
+  <NuGetAudit>false</NuGetAudit>
+  <SelfContained>false</SelfContained>
+  <UseSharedCompilation>false</UseSharedCompilation>
+  <ImplicitUsings>disable</ImplicitUsings>
+  <Product>ModelDock 模型管理器</Product>
+ </PropertyGroup>
+ <Target Name="PortableHost" AfterTargets="Publish">
+   <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)" AppHostDestinationPath="$(PublishDir)..\ModelDock.exe" AppBinaryName="程序\ModelDock.dll" IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')" WindowsGraphicalUserInterface="true" DotNetSearchLocations="AppRelative" AppRelativeDotNet="运行时"/>
+   <Delete Files="$(PublishDir)ModelDock.exe"/>
+ </Target>
+</Project>

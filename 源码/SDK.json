@@ -1,0 +1,6 @@
+{
+  "name": "dotnet-sdk-win-x64.zip",
+  "rid": "win-x64",
+  "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.zip",
+  "hash": "0f6f74b00a3a610520f722ae54ef00fdd5039df797eae23f42ed705a0d7d156759ca4aedbf888f5039d60d75e9a547e330e03e3f73a567a06c519fb09237c282"
+}

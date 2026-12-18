@@ -1,0 +1,6 @@
+<Project>
+ <PropertyGroup>
+  <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)..\构建\中间文件\</BaseIntermediateOutputPath>
+  <BaseOutputPath>$(MSBuildThisFileDirectory)..\构建\输出\</BaseOutputPath>
+ </PropertyGroup>
+</Project>
