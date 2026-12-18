@@ -8,7 +8,9 @@ using System.Collections.Generic;
 using System.Linq;
 namespace ModelDock;
 
-internal sealed class Settings{
+internal sealed record Settings{
+ public int LayoutVersion{get;set;}
+ public string? ShortcutLocationKey{get;set;}
  public string[] Roots{get;set;}=[DefaultFolders.Models];
  public string EngineRoot{get;set;}=DefaultFolders.Engines;
  public Dictionary<string,string> EngineFolders{get;set;}=new();
@@ -27,12 +29,56 @@ internal sealed class Settings{
  public double? X{get;set;}
  public double? Y{get;set;}
  public string? Selected{get;set;}
+
+ public Settings MapPaths(Func<string,string> path){
+  string? Optional(string? p)=>string.IsNullOrEmpty(p)?p:path(p);
+  RunPlan Map(RunPlan p)=>p with{
+   Model=p.Model with{Path=path(p.Model.Path),Vision=Optional(p.Model.Vision),Ple=Optional(p.Model.Ple),
+    Mtp=Optional(p.Model.Mtp),Tokenizer=Optional(p.Model.Tokenizer)},
+   Engine=p.Engine with{Path=path(p.Engine.Path)}
+  };
+  return this with{
+   Roots=Roots.Select(path).ToArray(),EngineRoot=path(EngineRoot),
+   EngineFolders=EngineFolders.ToDictionary(k=>k.Key,v=>path(v.Value)),
+   Last=Last==null?null:Map(Last),Recent=Recent.Select(Map).ToList(),
+   Profiles=Profiles.ToDictionary(k=>k.Key,v=>Map(v.Value)),
+   Voice=Voice with{Executable=Optional(Voice.Executable)??"",Weights=Optional(Voice.Weights)??""}
+  };
+ }
 }
 static class Store{
- public static string Root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,".."));
- public static string Data=>Path.Combine(Root,"数据");
- public static string Logs=>Path.Combine(Root,"日志");
- public static string Temp=>Path.Combine(Root,"缓存");
+ public static string Root{get=>DefaultFolders.Root;set=>DefaultFolders.Root=value;}
+ static string scope="";
+ public static string Data=>Path.Combine(Root,"数据",scope);
+ public static string Logs=>Path.Combine(Root,"日志",scope);
+ public static string Temp=>Path.Combine(Root,"缓存",scope);
+ public static void Initialize(){
+  // A used portable copy can travel on a USB drive. Never mix its settings, index,
+  // reports or engine caches with those on a different PC or Windows account.
+  using var account=System.Security.Principal.WindowsIdentity.GetCurrent();
+  var key=PortableSetup.Key(Environment.MachineName+"\n"+account.User?.Value);
+  var owner=Path.Combine(Directory.CreateDirectory(Path.Combine(Root,"数据")).FullName,".本机");
+  if(!File.Exists(owner)){
+   try{
+    using var first=new FileStream(owner,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+    first.Write(Encoding.UTF8.GetBytes(key));
+   }catch(IOException)when(File.Exists(owner)){}
+  }
+  scope=File.ReadAllText(owner)==key?"":Path.Combine("本机",key);
+  foreach(var dir in new[]{DefaultFolders.Models,DefaultFolders.Engines,Temp,Logs,
+   Path.Combine(Data,"模型库"),Path.Combine(Data,"用量"),Path.Combine(Data,"性能记录")})Directory.CreateDirectory(dir);
+ }
+ public static long CacheSize(string path){
+  var top=new EnumerationOptions{AttributesToSkip=FileAttributes.ReparsePoint,IgnoreInaccessible=false};
+  var deep=new EnumerationOptions{AttributesToSkip=FileAttributes.ReparsePoint,IgnoreInaccessible=false,RecurseSubdirectories=true};
+  var root=new DirectoryInfo(path);
+  long size=root.EnumerateFiles("*",top).Sum(f=>f.Length);
+  foreach(var dir in root.EnumerateDirectories("*",top)){
+   if(dir.Name=="本机")continue; // Reserved for other PCs and accounts sharing this copy.
+   size+=dir.EnumerateFiles("*",deep).Sum(f=>f.Length);
+  }
+  return size;
+ }
  static string Config=>Path.Combine(Data,"设置.json");
  static readonly JsonSerializerOptions Options=new(){WriteIndented=true,Encoder=System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All)};
  public static string? Warning{get;private set;}
@@ -49,8 +95,12 @@ static class Store{
    if(!File.Exists(path))continue;
    try{
     if(JsonSerializer.Deserialize<Settings>(File.ReadAllText(path)) is Settings p&&Valid(p)){
-     p.EngineFolders=(p.EngineFolders??[]).Where(x=>Path.IsPathFullyQualified(x.Value??"")).ToDictionary(x=>x.Key,x=>x.Value);
+     p.EngineFolders??=[];
      p.Favorites??=[];p.Favorites.IntersectWith(p.Profiles.Keys);p.Voice??=new();
+     p=p.MapPaths(DefaultFolders.ToLocal);
+     p.EngineFolders=p.EngineFolders.Where(x=>Path.IsPathFullyQualified(x.Value??"")).ToDictionary(x=>x.Key,x=>x.Value);
+     if(p.LayoutVersion==0)PortableSetup.Upgrade(p);
+     p.Roots=p.Roots.Select(Path.TrimEndingDirectorySeparator).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
      if(p.IdleUnloadMinutes is <1 or >IdleWindow.MaxMinutes)p.IdleUnloadMinutes=IdleWindow.DefaultMinutes;
      if(!Enum.IsDefined(p.UsageUnit))p.UsageUnit=TokenUnit.Auto;
      if(path!=Config){useBackup=true;Warning="已从备份恢复设置，原配置将单独保留";}
@@ -65,7 +115,7 @@ static class Store{
  public static void Save(Settings p){
   if(readOnly)return;
   if(!Valid(p))throw new InvalidDataException("配置无效，已保留原文件");
-  var tmp=Config+".tmp";File.WriteAllText(tmp,JsonSerializer.Serialize(p,Options));
+  var tmp=Config+".tmp";File.WriteAllText(tmp,JsonSerializer.Serialize(p.MapPaths(DefaultFolders.ToStored) with{LayoutVersion=1},Options));
   if(File.Exists(Config))File.Replace(tmp,Config,useBackup?Config+"."+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".invalid":Config+".bak");else File.Move(tmp,Config);
   useBackup=false;
  }
@@ -87,6 +137,7 @@ internal static class Program{
   using var gate=new Mutex(true,name,out bool first);using var show=new EventWaitHandle(false,EventResetMode.AutoReset,name+".Show");
   if(!first){show.Set();return 0;}
   try{
+   Store.Initialize();
    var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
    app.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("/ModelDock;component/Theme.xaml",UriKind.Relative)});
    var shell=new Shell(check?args:null);app.MainWindow=shell;

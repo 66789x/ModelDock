@@ -46,6 +46,7 @@ public static partial class EngineReleases
     public static string Describe(StableRelease remote,EngineInfo local)
     {
         if(remote.Kind!=local.Kind) return "引擎不匹配";
+        if(local.Issue!=null) return "组件不完整";
         const string unknown="请核对版本";
         static int? Compare(string? cloud,string? installed)
         {

@@ -20,7 +20,7 @@ public sealed partial class LibraryController
     private int taskFilter;
     private readonly List<TransferItem> queue;
     private bool pumping;
-    private sealed class TransferItem
+    private sealed record TransferItem
     {
         public required DownloadSpec Spec {get;set;}
         public string Status {get;set;}="已暂停";
@@ -78,7 +78,9 @@ public sealed partial class LibraryController
         }
         DrawTasks();
     }
-    private bool SaveQueue()=>Save("下载",queue);
+    private bool SaveQueue()=>Save("下载",queue.Select(job=>job with{
+        Spec=job.Spec with{Root=DefaultFolders.ToStored(job.Spec.Root)}
+    }).ToArray());
     public event Action? GoSearch;
     public event Action<string>? TrialReady;
     private bool Enqueue(DownloadSpec spec,bool trial=false)

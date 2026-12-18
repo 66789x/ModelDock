@@ -1,5 +1,6 @@
-param([switch] $Publish,[switch] $WithRuntime,[switch] $IntegrationTests)
+param([switch] $Publish,[switch] $WithRuntime,[switch] $IntegrationTests,[string] $ReleaseStage)
 $ErrorActionPreference='Stop'
+if($ReleaseStage -and (!$Publish -or $IntegrationTests -or $WithRuntime)){throw '分发暂存只允许正式发布，运行时由发布脚本单独打包'}
 $root=Split-Path $PSScriptRoot -Parent
 $b=Join-Path $root '构建'
 $env:DOTNET_ROOT=Join-Path $b 'dotnet'
@@ -11,17 +12,24 @@ $env:NUGET_PACKAGES=Join-Path $b 'NuGet'
 $env:TEMP=$env:TMP=Join-Path $b '临时'
 [void][IO.Directory]::CreateDirectory($env:TEMP)
 $dotnet=Join-Path $env:DOTNET_ROOT 'dotnet.exe'
-if(!(Test-Path -LiteralPath $dotnet)){
- $manifest=Get-Content (Join-Path $PSScriptRoot 'SDK.json') -Raw |ConvertFrom-Json
+$install=!(Test-Path -LiteralPath $dotnet)
+if($install -or $ReleaseStage){
+ $manifest=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SDK.json') -Raw |ConvertFrom-Json
  $zip=Join-Path $b 'sdk.zip'
  if(!(Test-Path -LiteralPath $zip)){Invoke-WebRequest -Uri $manifest.url -OutFile $zip}
- if((Get-FileHash $zip -Algorithm SHA512).Hash -ne $manifest.hash){throw 'SDK 校验失败'}
- [IO.Compression.ZipFile]::ExtractToDirectory($zip,$env:DOTNET_ROOT)
+ if((Get-FileHash -LiteralPath $zip -Algorithm SHA512).Hash -ne $manifest.hash){throw 'SDK 校验失败'}
+ if($install){[IO.Compression.ZipFile]::ExtractToDirectory($zip,$env:DOTNET_ROOT)}
 }
 $proj=Join-Path $PSScriptRoot 'ModelDock.csproj'
 if($Publish){
  $out=Join-Path $b '便携版\程序'
- & $dotnet publish $proj -c Release "-p:IntegrationTests=$IntegrationTests" -o $out --nologo
+ $extra=@()
+ if($ReleaseStage){
+  if(Test-Path -LiteralPath $ReleaseStage){throw '分发暂存目录必须是新目录'}
+  $out=Join-Path $ReleaseStage '程序'
+  $extra=@("-p:BaseIntermediateOutputPath=$ReleaseStage/obj/","-p:BaseOutputPath=$ReleaseStage/bin/")
+ }
+ & $dotnet publish $proj -c Release "-p:IntegrationTests=$IntegrationTests" @extra -o $out --nologo
  if($LASTEXITCODE){throw '发布失败'}
  if($WithRuntime){
   $dest=Join-Path $out '运行时'

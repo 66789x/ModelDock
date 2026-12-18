@@ -7,8 +7,39 @@ using System.Windows;
 using System.Windows.Threading;
 using System.Windows.Media.Imaging;
 using System.Windows.Media;
+using System.Windows.Controls;
 namespace ModelDock;
 public partial class Shell{
+ void CheckContextProfiles(RunPlan original){
+  object? TagAt(int index)=>((ComboBoxItem)Profiles.Items[index]).Tag;
+  if(settings.Profiles.Count!=0||Profiles.Items.Count!=3||
+   TagAt(0) is not ContextProfile {ContextK:128,Label:"默认方案 · 128K"}||
+   TagAt(1) is not ContextProfile {ContextK:256,Label:"常用方案 · 256K"}||TagAt(2)!=null)
+   throw new Exception("built-in profiles");
+  var custom=original with{ContextK=64,FollowCC=false,MaxTokens=3333};
+  SetPlan(custom with{FollowCC=true},null);
+  if(Profiles.SelectedIndex!=2)throw new Exception("dynamic context marked as a fixed preset");
+  Profiles.SelectedIndex=1;
+  if(draft!=custom with{ContextK=256}||settings.Selected!=null||Context.SelectedItem as string!="256K")
+   throw new Exception("common context profile changed unrelated parameters");
+  Profiles.SelectedIndex=0;
+  if(draft!=custom with{ContextK=128}||settings.Profiles.Count!=0||settings.Selected!=null||Context.SelectedItem as string!="128K")
+   throw new Exception("default profile wrote user data or changed unrelated parameters");
+  Context.SelectedIndex=Array.IndexOf(kChoices,256)+1;
+  if(Profiles.SelectedIndex!=1)throw new Exception("manual context edit did not update profile");
+  Context.SelectedIndex=Array.IndexOf(kChoices,64)+1;
+  if(Profiles.SelectedIndex!=2||draft!=custom)throw new Exception("custom context lost");
+  const string duplicate="默认方案 · 128K";
+  settings.Profiles.Add(duplicate,custom);
+  SetPlan(custom,duplicate);
+  if(Profiles.SelectedIndex!=3||TagAt(3) as string!=duplicate)throw new Exception("saved profile shadowed by preset");
+  Profiles.SelectedIndex=0;
+  if(settings.Selected!=null||settings.Profiles[duplicate]!=custom||draft!=custom with{ContextK=128})
+   throw new Exception("preset modified same-name user profile");
+  Profiles.SelectedIndex=3;
+  if(settings.Selected!=duplicate||draft!=custom)throw new Exception("saved profile did not restore");
+  settings.Profiles.Remove(duplicate);SetPlan(original,null);
+ }
  async Task Verify(string[] args){
   int status=0;
   string dir=Path.GetFullPath(args[1]);Directory.CreateDirectory(dir);
@@ -27,7 +58,6 @@ public partial class Shell{
     }
     return;
    }
-   if(models.Count==0||engines.Count==0||draft==null)throw new Exception(error??"未发现配置");
    async Task Shot(FrameworkElement page,string name){
     await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
     await Task.Delay(240);
@@ -36,6 +66,10 @@ public partial class Shell{
     bmp.Render(page);var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(bmp));
     using var stream=File.Create(Path.Combine(dir,name+".png"));enc.Save(stream);
    }
+   if(args.Contains("--portable")){
+    await VerifyPortable(log,Shot);return;
+   }
+   if(models.Count==0||engines.Count==0||draft==null)throw new Exception(error??"未发现配置");
    if(args.Contains("--idle-live")){
     await VerifyUnload(log,Shot);return;
    }
@@ -164,13 +198,13 @@ public partial class Shell{
     if(PreferredBasalt(blackwell)?.Kind!="Basalt"||PreferredBasalt(blackwell with{Shared=true})!=null||
        PreferredBasalt(blackwell with{Driver="570.1"})!=null||PreferredBasalt(blackwell with{Gpu="NVIDIA RTX 4070"})!=null||
        PreferredBasalt(blackwell,"not installed")!=null)throw new Exception("Basalt device or model guard");
-    if(profileKeys.Length!=1||profileKeys[0]!=""||settings.Profiles.Count!=0)throw new Exception("extra templates");
+    CheckContextProfiles(original);
     void ClickStar()=>Star.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
     var custom=original with{Parallel=1,ContextK=8,FollowCC=false,Vision="off",MaxTokens=4096};
     SetPlan(custom,null);ClickStar();
     string firstName=settings.Selected??throw new Exception("missing automatic name");
     if(settings.Profiles[firstName]!=custom||!settings.Favorites.Contains(firstName)||Star.Content as string!="★"||
-     Profiles.SelectedIndex!=0||profileKeys.Length!=2)throw new Exception("one click favorite");
+     Profiles.SelectedIndex!=0||Profiles.Items.Count!=4)throw new Exception("one click favorite");
     Edit(plan=>plan with{Parallel=1});
     if(settings.Selected!=firstName)throw new Exception("unchanged edit lost star");
     Store.Save(settings);
@@ -179,24 +213,24 @@ public partial class Shell{
      throw new Exception("one click favorite not persisted");
     ClickStar();
     if(settings.Favorites.Count!=0||settings.Profiles.Count!=1)throw new Exception("unstar lost plan");
-    Profiles.SelectedIndex=starredCount;ClickStar();
-    if(settings.Selected!=firstName||settings.Profiles.Count!=1||starredCount!=1)throw new Exception("unstar / reuse");
+    Profiles.SelectedIndex=2;ClickStar();
+    if(settings.Selected!=firstName||settings.Profiles.Count!=1||settings.Favorites.Count!=1)throw new Exception("unstar / reuse");
     SetPlan(custom,null);ClickStar();
-    if(settings.Selected!=firstName||starredCount!=1||settings.Profiles.Count!=1)throw new Exception("repeat star duplicated plan");
+    if(settings.Selected!=firstName||settings.Favorites.Count!=1||settings.Profiles.Count!=1)throw new Exception("repeat star duplicated plan");
     Edit(plan=>plan with{MaxTokens=8192});
     if(settings.Selected!=null||Star.Content as string!="☆")throw new Exception("change did not detach");
     ClickStar();
     if(settings.Selected==firstName||settings.Profiles.Count!=2||settings.Profiles[firstName]!=custom||
-       settings.Profiles[settings.Selected!].MaxTokens!=8192||starredCount!=2)throw new Exception("duplicate name or lost options");
+       settings.Profiles[settings.Selected!].MaxTokens!=8192||settings.Favorites.Count!=2)throw new Exception("duplicate name or lost options");
     settings.Favorites.Clear();settings.Profiles.Clear();SetPlan(original,null);
-    File.AppendAllText(log,"PASS GPU preference / single template / direct star / reselect / persistence / duplicate protection\n");
+    File.AppendAllText(log,"PASS GPU preference / context profiles / direct star / reselect / persistence / duplicate protection\n");
    }
    settings.Profiles["我的日常 · 4 路"]=original;
    SetPlan(original,"我的日常 · 4 路");ToggleFavorite("我的日常 · 4 路");Toast.Visibility=Visibility.Collapsed;
    ChangeAndRestore();
    void ChangeAndRestore(){
     var other=models.First(m=>m.Kind=="llama.cpp");ChooseModel(other);
-    if(starredCount!=1||profileKeys[0]!="我的日常 · 4 路")throw new Exception("global starred list");
+    if(settings.Favorites.Count!=1||((ComboBoxItem)Profiles.Items[0]).Tag as string!="我的日常 · 4 路")throw new Exception("global starred list");
     Profiles.SelectedIndex=0;
     if(draft!.Model.Path!=original.Model.Path||Star.Content as string!="★")throw new Exception("favorite selection");
    }
@@ -205,9 +239,9 @@ public partial class Shell{
     Store.Save(settings);
     if(!Store.Load().Favorites.Contains("我的日常 · 4 路"))throw new Exception("favorite not persisted");
     Star.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-    if(starredCount!=0||!settings.Profiles.ContainsKey("我的日常 · 4 路"))throw new Exception("unstar changed original");
+    if(settings.Favorites.Count!=0||!settings.Profiles.ContainsKey("我的日常 · 4 路"))throw new Exception("unstar changed original");
     Star.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-    if(starredCount!=1)throw new Exception("favorite button");
+    if(settings.Favorites.Count!=1)throw new Exception("favorite button");
     Fold.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
     Navigate(7);await Shot(Frame,"折叠侧栏");
     var left=SettingsNav.TranslatePoint(new Point(SettingsNav.ActualWidth,SettingsNav.ActualHeight/2),Frame);

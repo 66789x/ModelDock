@@ -147,7 +147,9 @@ public sealed partial class WorkloadController
         {
             var p=item.Plan;
             sb.AppendLine($"\n## {item.Version} · {item.Title}\n");
-            sb.AppendLine($"{item.Created.LocalDateTime:g} · {item.Device} · {p.ContextK}K · {p.Parallel} 并发 · {p.KV} KV · 图片 {p.Vision} · 推测解码 {p.Draft} · 方法 {item.Method}\n");
+            sb.AppendLine(item.Unlinked
+                ? $"文件时间 {item.Created.LocalDateTime:g} · CSV 未记录模型、设备和运行配置\n"
+                : $"{item.Created.LocalDateTime:g} · {item.Device} · {p.ContextK}K · {p.Parallel} 并发 · {p.KV} KV · 图片 {p.Vision} · 推测解码 {p.Draft} · 方法 {item.Method}\n");
             sb.AppendLine("| 项目 | 组数 | 平均输入 token | 平均输出 token | 速度 tok/s | 平均组耗时 s |");
             sb.AppendLine("|---|---:|---:|---:|---:|---:|");
             foreach(var key in TestKeys)

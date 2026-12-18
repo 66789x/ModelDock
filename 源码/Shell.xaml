@@ -24,7 +24,7 @@
    <Grid.ColumnDefinitions><ColumnDefinition x:Name="SideColumn" Width="182"/><ColumnDefinition/></Grid.ColumnDefinitions>
    <Border Background="#F3F7F9" BorderBrush="#E5EAF0" BorderThickness="0,0,1,0">
     <Grid>
-     <Grid.RowDefinitions><RowDefinition Height="78"/><RowDefinition Height="334"/><RowDefinition/><RowDefinition Height="224"/></Grid.RowDefinitions>
+     <Grid.RowDefinitions><RowDefinition Height="78"/><RowDefinition Height="334"/><RowDefinition/><RowDefinition Height="246"/></Grid.RowDefinitions>
      <StackPanel x:Name="BrandArea" Background="Transparent" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="19,0,0,0" ToolTip="右键打开快捷菜单">
       <Image Name="SidebarLogo" Source="{StaticResource ModelDockMark}" Width="33" Height="33" AutomationProperties.Name="ModelDock"/>
       <TextBlock x:Name="Brand" Text="ModelDock" Margin="8,0,0,0" VerticalAlignment="Center" FontSize="19" FontWeight="Bold" FontFamily="Segoe UI Variable Display, Segoe UI"/>
@@ -41,6 +41,7 @@
        <m:Meter x:Name="VramBar" Height="7" Margin="0,7,0,14"/>
        <Grid><TextBlock Text="内存" Style="{StaticResource MutedText}" FontSize="12"/><TextBlock Name="RamLabel" HorizontalAlignment="Right" Foreground="#42515A" FontSize="12" FontWeight="SemiBold" Text="—"/></Grid>
        <m:Meter x:Name="RamBar" Height="7" Margin="0,7,0,0" Color="#568DEF"/>
+       <TextBlock x:Name="InstalledRamLabel" Style="{StaticResource MutedText}" FontSize="12" Margin="0,6,0,0" Visibility="Collapsed"/>
       </StackPanel>
 
       <Grid VerticalAlignment="Bottom" Height="65">
@@ -76,6 +77,8 @@
       <TextBlock Style="{StaticResource MutedText}" Grid.Column="2" Text="运行方案" FontSize="12" VerticalAlignment="Top"/>
       <ComboBox Name="Models" Height="36" VerticalAlignment="Bottom" Margin="0,0,12,0" AutomationProperties.Name="选择模型"/>
       <ComboBox Name="Engines" Grid.Column="1" Height="36" VerticalAlignment="Bottom" Margin="0,0,12,0" AutomationProperties.Name="选择引擎"/>
+      <TextBlock Name="ModelPrompt" Style="{StaticResource MutedText}" IsHitTestVisible="False" VerticalAlignment="Bottom" Margin="13,0,40,10"/>
+      <TextBlock Name="EnginePrompt" Grid.Column="1" Style="{StaticResource MutedText}" IsHitTestVisible="False" VerticalAlignment="Bottom" Margin="13,0,40,10"/>
       <Grid Grid.Column="2" Height="36" VerticalAlignment="Bottom">
        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="42"/><ColumnDefinition Width="42"/></Grid.ColumnDefinitions>
        <ComboBox Name="Profiles" Height="36" AutomationProperties.Name="我的方案"/>

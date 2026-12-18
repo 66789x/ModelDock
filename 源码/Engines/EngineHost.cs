@@ -26,7 +26,7 @@ public sealed class EngineHost : IEngineHost
     public bool Alive { get { lock (sync) return job is {Running:true}; } }
     public IReadOnlyList<EngineInfo> Discover(string root) => EngineCommand.Scan(root);
     public static bool Compatible(ModelPack model,EngineInfo engine) =>
-        engine.Kind=="Gufo" ? GufoModels.Supports(model) : model.Kind==engine.Kind;
+        engine.Issue==null && (engine.Kind=="Gufo" ? GufoModels.Supports(model) : model.Kind==engine.Kind);
     public static string? GufoHardwareIssue() => GufoEngine.HardwareIssue();
     public static void Validate(RunPlan plan) => EngineCommand.CheckFiles(plan);
     public int? ReadContextK(string alias,int port)

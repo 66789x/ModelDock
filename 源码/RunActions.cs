@@ -80,14 +80,15 @@ public partial class Shell {
   PlanAction.Content=secondary;
   PlanState.Text=error!=null?"请检查配置":stopping?"正在卸载模型":waitForIdle?"等待请求完成":
    dirty?"有配置待应用":running?snap.Ready?"当前方案正在运行":everReady?"正在检查引擎":"正在准备引擎":
-   unloadNote!=null?"模型已自动卸载":draft==null?"尚未选择模型":"准备运行";
+   unloadNote!=null?"模型已自动卸载":draft!=null?"准备运行":Models.SelectedItem==null?"尚未选择模型":"需要匹配引擎";
   PlanState.Foreground=error!=null?Red:Accent;
   PlanHint.Text=error??(stopping?"正在释放模型占用的内存和显存。":
    waitForIdle?"队列清空后自动加载新配置，请暂停发送请求。":
    dirty?"当前任务继续使用原配置，完成后可切换到新配置。":
    running&&!everReady?"加载完成后即可对话，取消加载会保留当前方案。":
-   running?RunningHint():unloadNote??(draft==null?"请选择本地模型和对应引擎。":
-   $"{draft.Engine.Kind}  ·  {draft.ContextK}K 上下文  ·  {draft.Parallel} 路并发"+
+   running?RunningHint():unloadNote??(draft==null?(Models.SelectedItem==null?"请选择本地模型和对应引擎。":
+     detected.Count>0?"查看引擎下拉列表中的适配条件。":"请在引擎管理中安装对应版本。"):
+   $"{BrandName(draft.Engine.Kind)}  ·  {draft.ContextK}K 上下文  ·  {draft.Parallel} 路并发"+
    (draft.Engine.Kind=="llama.cpp"?$"\n总上下文预算 {draft.ContextK*draft.Parallel}K，请留意显存余量。":"")));
   PlanHint.ToolTip=PlanHint.Text;
  }

@@ -49,17 +49,12 @@ public sealed partial class WorkloadController
             var history=new List<BenchRecord>();int failed=0;
             try
             {
-                if(File.Exists(BenchRecord.Source)) history.AddRange(BenchRecord.Import(BenchRecord.Source));
-            }
-            catch { failed++; }
-            try
-            {
                 if(Directory.Exists(historyFolder))
                 {
                     var files=Directory.GetFiles(historyFolder,"*.json").OrderDescending().Take(40).Reverse();
                     foreach(var path in files)
                     {
-                        try {history.AddRange(BenchRecord.Import(path));}
+                        try {history.AddRange(BenchRecord.ReadHistory(path));}
                         catch {failed++;}
                     }
                 }
@@ -121,6 +116,7 @@ public sealed partial class WorkloadController
     {
         var p=a.Plan;var q=b.Plan;
         if (a.Method!=b.Method) return "测试方法不同";
+        if (a.Unlinked || b.Unlinked) return "CSV 缺少运行配置";
         if (a.Device!=b.Device) return "测试环境不同";
         if (!string.Equals(p.Model.Path,q.Model.Path,StringComparison.OrdinalIgnoreCase))return "模型文件不同";
         if (p.ContextK!=q.ContextK || p.KV!=q.KV || p.Parallel!=q.Parallel || p.Vision!=q.Vision || p.Draft!=q.Draft || p.Gpu!=q.Gpu) return "运行参数不同";
@@ -268,17 +264,23 @@ public sealed partial class WorkloadController
             Grid.SetColumnSpan(hint,2);
             return slot;
         }
+        var caption=Put(slot,Gap(Label(record.Title,13,Body),4,0,8),1,1);
+        Grid.SetColumnSpan(caption,2);
+        caption.ToolTip=record.Title;
+        if(record.Unlinked)
+        {
+            var note=Put(slot,Gap(Label($"未关联模型   ·   文件时间 {record.Created.LocalDateTime:g}",12,Muted),4),1,2);
+            Grid.SetColumnSpan(note,2);
+            return slot;
+        }
         var use=Put(slot,Link("保存方案",()=>
         {
             var plan=record.Plan with {Engine=record.Plan.Engine with {Path=""}};
             SavePlan?.Invoke(plan,$"{record.Version} · {record.Plan.Parallel} 路");
         }),2);
         use.ToolTip="保存为运行方案，保留本次测试的引擎版本和配置";
-        var caption=Put(slot,Gap(Label(record.Title,13,Body),4,0,8),1,1);
-        Grid.SetColumnSpan(caption,2);
-        caption.ToolTip=record.Title;
         var p=record.Plan;
-        string date=record.Method==BenchRecord.Legacy?record.Created.ToString("yyyy-MM-dd"):record.Created.LocalDateTime.ToString("MM-dd HH:mm");
+        string date=record.Created.LocalDateTime.ToString("MM-dd HH:mm");
         string settings=$"{p.ContextK}K   ·   {p.Parallel} 路   ·   {p.KV.ToUpperInvariant()} KV";
         var context=Put(slot,Gap(Label(settings+"     /     "+date,12,Muted),4),1,2);
         Grid.SetColumnSpan(context,2);

@@ -24,9 +24,11 @@ public sealed partial class LibraryController:ILibrary,IDisposable
     private readonly Dictionary<string,ModelIndex.Header> cache;
     private ModelIndex.Catalog catalog=new(Array.Empty<ModelIndex.PackInfo>(),0,0,0,0);
     private string[] roots=Array.Empty<string>();
+    private bool rebuildIndex;
+    private readonly Border scanButton=new();
     private int tab;
     private bool disposed;
-    private readonly Grid view=GridOf("47,42,*,42"), local=GridOf("68,*");
+    private readonly Grid view=GridOf("47,42,*,Auto"), local=GridOf("68,*");
     private readonly Border content=new(), footer=new(), details=new(),localEmpty=new();
     private readonly StackPanel navigation=Stack(false);
     private readonly TextBox localQuery=new(){Height=34,FontSize=13};
@@ -50,24 +52,41 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         data=Path.Combine(dataDir,"模型库");
         cache=Read<Dictionary<string,ModelIndex.Header>>("索引")??new();
         prefs=Read<Preferences>("筛选")??new();
-        if(!DownloadSpec.LocalRoot(prefs.DownloadRoot))prefs.DownloadRoot="";
         prefs.Sources??=new();
         prefs.Queries??=new();prefs.Packs??=new();prefs.Repos??=new();
         prefs.Packs.RemoveAll(string.IsNullOrWhiteSpace);prefs.Repos.RemoveAll(string.IsNullOrWhiteSpace);
         prefs.Queries.RemoveAll(q=>q==null||q.Text==null||q.Sort<0||q.Sort>=sort.Items.Count||q.Engine<0||q.Engine>=kind.Items.Count||q.Label<0||q.Label>=tag.Items.Count);
         queue=Read<List<TransferItem>>("下载")??new();
+        MigrateLibraryPaths();
         view.Margin=new Thickness(28,22,28,18);
         var header=Columns("*,105,9,105,9,111");header.Margin=new Thickness(0,-8,0,0);
         Add(header,Text("模型仓库",23,Ink,true));
-        var rescan=IconButton("重新扫描","\uE72C",()=>Rescan?.Invoke());
         var import=IconButton("导入文件","\uE898",Import,"Primary");
         var folder=IconButton("添加目录","\uE838",ImportFolders);
-        rescan.Height=import.Height=folder.Height=34;
-        Add(header,rescan,1);Add(header,folder,3);Add(header,import,5);
+        scanButton.Height=import.Height=folder.Height=34;
+        Add(header,scanButton,1);Add(header,folder,3);Add(header,import,5);
         Add(view,header);
         var bar=new Border{BorderBrush=BrushOf(Rule),BorderThickness=new Thickness(0,0,0,1),Child=navigation};
         Add(view,bar,row:1);Add(view,content,row:2);Add(view,footer,row:3);
         SetupLocal();SetupSearch();SetupTasks();ShowTab(0);
+    }
+    private void MigrateLibraryPaths()
+    {
+        static string Local(string path)
+        {
+            try{return DefaultFolders.ToLocal(path);}
+            catch(Exception e) when(e is InvalidDataException or ArgumentException or IOException or NotSupportedException){return "";}
+        }
+        prefs.DownloadRoot=Local(prefs.DownloadRoot);
+        if(!DownloadSpec.LocalRoot(prefs.DownloadRoot) ||
+            (!prefs.PortablePaths && DefaultFolders.MissingOldDefault(prefs.DownloadRoot,"models")))prefs.DownloadRoot="";
+        prefs.Packs=prefs.Packs.Select(Local).Where(Path.IsPathFullyQualified).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var sources=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var (path,id) in prefs.Sources)
+            if(Local(path) is { Length:>0 } full && Path.IsPathFullyQualified(full))sources[full]=id;
+        prefs.Sources=sources;
+        queue.RemoveAll(item=>item?.Spec?.Root==null);
+        foreach(var item in queue)item.Spec=item.Spec with{Root=Local(item.Spec.Root)};
     }
     public void Dispose()
     {
@@ -77,27 +96,53 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         foreach(var job in queue)job.Token?.Cancel();
         SaveQueue();hub.Dispose();
     }
-    public void SetRoots(string[] paths)=>roots=paths.Where(x=>!string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    public void SetRoots(string[] paths)
+    {
+        roots=NormalizeRoots(paths);
+        UpdateScanStatus("");
+    }
+    private static string[] NormalizeRoots(IEnumerable<string> paths)=>paths.Where(x=>!string.IsNullOrWhiteSpace(x))
+        .Select(Path.TrimEndingDirectorySeparator).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    internal void RescanModels()
+    {
+        ResetLocalFilters();
+        rebuildIndex=true;
+        Rescan?.Invoke();
+    }
     public async Task<IReadOnlyList<ModelPack>> ScanAsync(string[] paths,CancellationToken ct)
     {
+        var startedWith=roots;
         await scanLock.WaitAsync(ct);
         try
         {
-            var result=await Task.Run(()=>
+            if(disposed||roots!=startedWith)return [];
+            bool rebuild=rebuildIndex;
+            rebuildIndex=false;
+            UpdateScanStatus("正在扫描…");
+            var (result,locations)=await Task.Run(()=>
             {
+                if(rebuild)cache.Clear();
                 var index=ModelIndex.Scan(paths,cache,ct);
-                Save("索引",cache);
-                return index;
+                var states=startedWith.ToDictionary(x=>x,x=>File.Exists(x)?"文件":Directory.Exists(x)?"目录":"离线",StringComparer.OrdinalIgnoreCase);
+                ct.ThrowIfCancellationRequested();
+                if(roots==startedWith)Save("索引",cache);
+                return (index,states);
             },ct);
-            if(!disposed)
+            ct.ThrowIfCancellationRequested();
+            if(!disposed&&roots==startedWith)
             {
-                if(roots.Length==0)SetRoots(paths);
+                locationStates=locations;
                 catalog=result;
-                RefreshTabs();FilterLocal();UpdateFooter();
+                RefreshTabs();FilterLocal();UpdateScanStatus($"{DateTime.Now:HH:mm:ss} 已扫描");
                 if(tab==1&&hasSearched)FilterSearch();else searchDirty=true;
                 if(tab==2)RefreshSaved();
             }
             return result.Packs.Select(x=>x.Model).ToArray();
+        }
+        catch
+        {
+            if(!disposed&&roots==startedWith)UpdateScanStatus(ct.IsCancellationRequested?"":"扫描失败");
+            throw;
         }
         finally{scanLock.Release();}
     }
@@ -109,7 +154,7 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         ShowTab(0);
     }
 
-    private void Import()
+    internal void Import()
     {
         var picker=new OpenFileDialog{Title="选择模型主文件，可多选",Multiselect=true,CheckFileExists=true,
             Filter="模型包|*.gguf;*.strata;*.basalt"};
@@ -126,21 +171,26 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         applyingLocal=false;
         FilterLocal();
     }
-    private void ImportFolders()
+    internal void ImportFolders()
     {
         var picker=new OpenFolderDialog{Title="选择语言模型所在目录，可多选",Multiselect=true};
         if(picker.ShowDialog()!=true)return;
         ResetLocalFilters();ShowTab(0);AddRoots(picker.FolderNames);
     }
-    private void AddRoot(string path)=>AddRoots(new[]{path});
-    private void AddRoots(IEnumerable<string> added)
+    private void AddRoot(string path)
     {
-        var update=roots.Concat(added.Where(path=>!roots.Any(r=>
-            string.Equals(r,path,StringComparison.OrdinalIgnoreCase)||
-            (Path.GetFullPath(path).StartsWith(Path.TrimEndingDirectorySeparator(r)+"\\",StringComparison.OrdinalIgnoreCase)
-             &&Directory.Exists(r))))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        // A completed download inside a scanned folder needs a rescan, not another root.
+        if(roots.Any(r=>path.StartsWith(r.TrimEnd('\\','/')+"\\",StringComparison.OrdinalIgnoreCase)))
+            Rescan?.Invoke();
+        else AddRoots([path]);
+    }
+    internal void AddRoots(IEnumerable<string> added)=>ChangeRoots(roots.Concat(added));
+    private void RemoveRoot(string path)=>ChangeRoots(roots.Where(r=>!r.Equals(path,StringComparison.OrdinalIgnoreCase)));
+    private void ChangeRoots(IEnumerable<string> paths)
+    {
+        var update=NormalizeRoots(paths);
         if(!roots.SequenceEqual(update,StringComparer.OrdinalIgnoreCase))
-        { SetRoots(update);RootsChanged?.Invoke(roots); }
+        { roots=update;UpdateScanStatus("");RootsChanged?.Invoke(roots); }
         Rescan?.Invoke();
     }
     public string DownloadFolder=>DownloadRoot();
@@ -162,58 +212,14 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         if(change)packRows.Items.Refresh();
         if(packRows.SelectedItem!=null)PackDetail(packRows.SelectedItem);
     }
-    public void ManageRoots()
-    {
-        var dialog=Dialog("扫描位置",760,465);
-        var list=new ListBox{Margin=new Thickness(0,12,0,17),FontSize=13,Padding=new Thickness(8),BorderBrush=BrushOf(Rule)};
-        var paths=roots.ToList();
-        void Remove(){if(list.SelectedIndex>=0){paths.RemoveAt(list.SelectedIndex);Render();}}
-        void Render()
-        {
-            list.Items.Clear();
-            foreach(string path in paths)
-            {
-                bool file=ModelIndex.Weight(path)&&!Directory.Exists(path);
-                var row=Stack(false);row.Height=37;
-                row.Children.Add(Icon(file?"\uE8A5":"\uE8B7",file?Blue:Teal));
-                var label=Caption(file?"单文件":"目录");label.Margin=new Thickness(12,0,0,0);label.Width=58;row.Children.Add(label);
-                row.Children.Add(Text(path));
-                var item=new ListBoxItem{Content=row,ToolTip=path};
-                item.PreviewMouseRightButtonDown+=(_,_)=>item.IsSelected=true;
-                item.ContextMenu=Actions(("复制路径","\uE8C8",()=>Copy(path)),("从索引中移除","\uE738",Remove));
-                list.Items.Add(item);
-            }
-        }
-        Render();
-        var body=GridOf("32,23,*,36");body.Margin=new Thickness(22);
-        Add(body,Text("扫描位置",16,Ink,true));Add(body,Caption("目录包含所有子文件夹。单文件只匹配同一套附件。移除索引会保留原文件。"),row:1);
-        Add(body,list,row:2);
-        var actions=Columns("110,9,110,9,136,*,115");
-        void Append(string[] values)
-        {
-            foreach(var v in values)if(!paths.Contains(v,StringComparer.OrdinalIgnoreCase))paths.Add(v);
-            Render();
-        }
-        Add(actions,IconButton("添加目录","\uE8B7",()=>
-        {
-            var select=new OpenFolderDialog{Title="选择语言模型所在目录，可多选",Multiselect=true};
-            if(select.ShowDialog(dialog)==true)Append(select.FolderNames);
-        }));
-        Add(actions,IconButton("添加文件","\uE710",()=>
-        {
-            var select=new OpenFileDialog{Title="选择模型主文件，可多选",Multiselect=true,Filter="模型包|*.gguf;*.strata;*.basalt"};
-            if(select.ShowDialog(dialog)==true)Append(select.FileNames.Where(x=>!ModelIndex.Auxiliary(x)).ToArray());
-        }),2);
-        Add(actions,ButtonOf("从索引中移除",Remove,"Link"),4);
-        Add(actions,ButtonOf("保存并扫描",()=>
-        {
-            SetRoots(paths.ToArray());dialog.Close();RootsChanged?.Invoke(roots);Rescan?.Invoke();
-        },"Primary"),6);
-        Add(body,actions,row:3);dialog.Content=body;dialog.ShowDialog();
-    }
     private void ShowTab(int index)
     {
         tab=index;
+        if(index==1)
+            scanButton.Child=IconButton("刷新列表","\uE72C",RetryPage);
+        else
+            scanButton.Child=IconButton("重新扫描","\uE72C",RescanModels);
+        scanButton.ToolTip=index==1?"重新获取当前页的在线模型和文件":"清除本地筛选，重新读取扫描位置中的模型文件";
         RefreshTabs();
         if(index==0)content.Child=local;
         else if(index==1)
@@ -246,21 +252,28 @@ public sealed partial class LibraryController:ILibrary,IDisposable
     }
     private void UpdateFooter()
     {
+        footer.MinHeight=42;
         if(tab==1){SearchFooter();return;}
         if(tab==2){footer.Child=Caption("收藏保存在本机，取消收藏不会删除模型文件。");return;}
-        var bottom=Columns("*,140");
+        var bottom=GridOf("40,Auto");
+        var summary=Columns("*,Auto");
         var line=Stack(false);
         var totals=Text($"{catalog.Packs.Length} 套模型     ·     {Size(catalog.Size)}",13,Txt);
-        totals.ToolTip=$"权重与附件共 {catalog.Paths} 条路径，去重后为 {catalog.Files} 个文件";
-        totals.Margin=new Thickness(0,5,14,0);line.Children.Add(totals);
+        totals.ToolTip=$"已识别的模型权重与附件共 {catalog.Paths} 条路径，总大小按去重后的 {catalog.Files} 个文件计算";
+        totals.Margin=new Thickness(0,0,14,0);line.Children.Add(totals);
         if(catalog.Skipped>0)
         {
             var skipped=Text($"跳过 {catalog.Skipped}",13,"#A24D2A");
             skipped.ToolTip="包括无权限、无法读取、格式异常或缺少分卷的条目。";line.Children.Add(skipped);
         }
-        Add(bottom,line);var manage=IconButton("管理扫描位置","\uE713",ManageRoots,"Link");
-        manage.HorizontalAlignment=HorizontalAlignment.Right;manage.Margin=new Thickness(0,8,0,0);
-        Add(bottom,manage,1);footer.Child=bottom;
+        Add(summary,line);Add(summary,Caption(scanStatus),1);Add(bottom,summary);
+        var locations=Columns("104,*,104");
+        Add(locations,Text($"扫描位置  {roots.Length}",13,Txt,true));
+        var paths=Scroll(LocationRows());paths.MaxHeight=72;Add(locations,paths,1);
+        var add=IconButton("添加目录","\uE838",ImportFolders,"Link");
+        add.Height=34;Add(locations,add,2);
+        var card=Card(locations);card.Padding=new Thickness(14,3,8,3);
+        Add(bottom,card,row:1);footer.Child=bottom;
     }
 
     private static bool SamePack(ModelIndex.PackInfo p,RunPlan? plan)=>plan!=null&&p.Aliases.Contains(plan.Model.Path,StringComparer.OrdinalIgnoreCase);
@@ -329,9 +342,7 @@ public sealed partial class LibraryController:ILibrary,IDisposable
             ("查看文件与路径","\uE8A5",()=>owner.ShowPaths(p)),
             ("打开所在目录","\uE8B7",()=>Open(Path.GetDirectoryName(m.Path)!)),
             ("复制模型路径","\uE8C8",()=>Copy(m.Path)),
-            ("复制模型名称","\uE8C8",()=>Copy(m.Family)),
-            MenuDivider,
-            ("管理扫描位置","\uE713",owner.ManageRoots));
+            ("复制模型名称","\uE8C8",()=>Copy(m.Family)));
     }
     private FrameworkElement PackRow(object obj)
     {
@@ -578,7 +589,7 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         }
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException){return false;}
     }
-    private static string Size(long bytes)=>bytes>=1073741824?(bytes/1073741824d).ToString("0.00")+" GiB":
+    internal static string Size(long bytes)=>bytes>=1073741824?(bytes/1073741824d).ToString("0.00")+" GiB":
         bytes>=1048576?(bytes/1048576d).ToString("0.0")+" MiB":bytes>=1024?(bytes/1024d).ToString("0.0")+" KiB":bytes+" B";
     private static bool Contains(string source,string query)=>source.Contains(query,StringComparison.OrdinalIgnoreCase);
     private static void Tell(string text)=>MessageBox.Show(text,"ModelDock · 模型库",MessageBoxButton.OK,MessageBoxImage.Information);

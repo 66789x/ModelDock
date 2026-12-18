@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
@@ -9,6 +10,7 @@ internal sealed class Hardware:IDisposable{
  [StructLayout(LayoutKind.Sequential)]struct Mem{public uint Size,Load;public ulong Total,Avail,Commit,FreeCommit,Virtual,FreeVirtual,Ex;}
  [StructLayout(LayoutKind.Sequential)]struct GMem{public ulong Total,Free,Used;}
  [DllImport("kernel32.dll")]static extern bool GlobalMemoryStatusEx(ref Mem mem);
+ [DllImport("kernel32.dll")]static extern bool GetPhysicallyInstalledSystemMemory(out ulong kilobytes);
  [DllImport("nvml.dll"),DefaultDllImportSearchPaths(DllImportSearchPath.System32)]static extern int nvmlInit_v2();
  [DllImport("nvml.dll"),DefaultDllImportSearchPaths(DllImportSearchPath.System32)]static extern int nvmlShutdown();
  [DllImport("nvml.dll"),DefaultDllImportSearchPaths(DllImportSearchPath.System32)]static extern int nvmlDeviceGetHandleByIndex_v2(uint i,out IntPtr device);
@@ -27,14 +29,24 @@ internal sealed class Hardware:IDisposable{
   double? percent=previousTicks!=0&&total>previousTicks&&idle>=previousIdle?Math.Clamp((1-(idle-previousIdle)/(double)(total-previousTicks))*100,0,100):null;
   previousTicks=total;previousIdle=idle;return percent;
  }
- public sealed record Info(string Gpu,string Driver,string Cpu,double Vram,double? Vused,double Ram,double Used,double CommitLeft,int Index,bool Shared,double? GpuLoad,double? Temp,double? Watts,double? CpuLoad,double Commit);
+ public sealed record Info(string Gpu,string Driver,string Cpu,double Vram,double? Vused,double Ram,double Used,double CommitLeft,int Index,bool Shared,double? GpuLoad,double? Temp,double? Watts,double? CpuLoad,double Commit,
+   double? InstalledRam=null,double? SharedLimit=null,double? SharedUsed=null){
+  // Count reserved UMA only when the adapter reports a dedicated segment
+  // and Windows excludes it from usable RAM. SharedLimit is never additive.
+  public double SeparateVram=>!Shared?Vram:Ram>0&&InstalledRam>Ram?
+    Math.Min(Vram,InstalledRam.Value-Ram):0;
+ }
  bool nv,init;
  readonly object gate=new();
+ readonly WindowsGraphics graphics=new();
+ List<WindowsGraphics.Adapter> adapters=[];
+ double? installedRam;
  string name="未识别显卡",driver="—",cpu="—";
  bool shared;
  const double GiB=1073741824d;
  void Init(){
   init=true;
+  if(GetPhysicallyInstalledSystemMemory(out var kib)&&kib>0)installedRam=kib/1048576d;
   try{
    using var key=Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");cpu=(key?.GetValue("ProcessorNameString") as string)?.Trim()??cpu;
    using var cls=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
@@ -48,25 +60,41 @@ internal sealed class Hardware:IDisposable{
    }
   }catch(Exception){}
   try{nv=nvmlInit_v2()==0;}catch(Exception){}
+  try{
+   adapters=WindowsGraphics.Enumerate();
+   // Preserve NVML GPU numbers, then expose remaining Windows adapters.
+   if(nv)adapters=adapters.OrderByDescending(a=>a.Vendor==0x10DE).ToList();
+  }catch(Exception e)when(e is DllNotFoundException or EntryPointNotFoundException or COMException){}
  }
  public Info Read(int index=0){
   lock(gate){
    if(!init)Init();
-   var mem=new Mem{Size=(uint)Marshal.SizeOf<Mem>()};GlobalMemoryStatusEx(ref mem);
-   double v=0;double? used=null,gpuLoad=null,temp=null,power=null;bool unified=shared;string gpu=name,drv=driver;
+   var mem=new Mem{Size=(uint)Marshal.SizeOf<Mem>()};
+   if(!GlobalMemoryStatusEx(ref mem))mem=default;
+   double v=0;double? used=null,gpuLoad=null,temp=null,power=null,sharedLimit=null,sharedUsed=null;
+   bool fallback=adapters.Count==0&&index==0,nvidia=false,unified=fallback&&shared;
+   string gpu=fallback?name:"未找到 GPU "+index,drv=fallback?driver:"—";
    if(nv)try{
     if(nvmlDeviceGetHandleByIndex_v2((uint)index,out var dev)==0){
-     unified=false;var sb=new StringBuilder(128);
+     nvidia=true;unified=false;var sb=new StringBuilder(128);
      if(nvmlDeviceGetName(dev,sb,128)==0)gpu=sb.ToString();
      if(nvmlSystemGetDriverVersion(sb.Clear(),128)==0)drv=sb.ToString();
      if(nvmlDeviceGetMemoryInfo(dev,out var vm)==0){v=vm.Total/GiB;used=vm.Used/GiB;}
      if(nvmlDeviceGetUtilizationRates(dev,out var util)==0)gpuLoad=util.Gpu;
      if(nvmlDeviceGetTemperature(dev,0,out var t)==0)temp=t;
      if(nvmlDeviceGetPowerUsage(dev,out var p)==0)power=p/1000d;
-    }else gpu="未找到 GPU "+index;
+    }
    }catch(Exception){}
-   return new(gpu,drv,cpu,v,used,mem.Total/GiB,(mem.Total-mem.Avail)/GiB,mem.FreeCommit/GiB,index,unified,gpuLoad,temp,power,ReadCpu(),mem.Commit/GiB);
+   if(!nvidia&&index>=0&&index<adapters.Count){
+    var adapter=adapters[index];
+    gpu=adapter.Name;drv=adapter.Driver??(gpu==name?driver:"—");
+    unified=adapter.Integrated;v=adapter.Dedicated;sharedLimit=adapter.SharedLimit;
+    try{(used,sharedUsed)=graphics.Usage(adapter.Luid);}
+    catch(Exception e)when(e is DllNotFoundException or EntryPointNotFoundException){}
+   }
+   return new(gpu,drv,cpu,v,used,mem.Total/GiB,(mem.Total-mem.Avail)/GiB,mem.FreeCommit/GiB,index,unified,gpuLoad,temp,power,ReadCpu(),mem.Commit/GiB,
+    installedRam,sharedLimit,sharedUsed);
   }
  }
- public void Dispose(){lock(gate){if(nv)nvmlShutdown();nv=false;}}
+ public void Dispose(){lock(gate){graphics.Dispose();if(nv)nvmlShutdown();nv=false;}}
 }

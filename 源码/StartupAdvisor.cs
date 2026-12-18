@@ -51,9 +51,11 @@ internal static class StartupAdvisor
         bool proven=SameFiles(p,known);
         bool live=proven&&SameFiles(p,active)&&active==known;
         if(p.Model.Bytes<=0)return Block("未读到模型包大小，请重新扫描模型仓库。");
-        // Leave room for the desktop and runtime. Shared graphics never contributes a second pool.
+        // Shared pages are already part of host RAM. Count only a separately
+        // reported reservation outside Windows RAM with known free capacity.
         double hostBudget=Math.Max(0,Math.Min(ram-4,commit-2));
-        double cardBudget=discrete?Math.Max(0,(graphics??0)-2):0;
+        double reserved=shared&&!cpu&&info.Shared&&info.Vused is double used?Math.Max(0,info.SeparateVram-used-2):0;
+        double cardBudget=discrete?Math.Max(0,(graphics??0)-2):reserved;
         double package=p.Model.Bytes/GiB;
         double margin=hostBudget+cardBudget-package;
         bool constrained=margin<0||ram<6||commit<4||discrete&&(graphics==null||graphics<3);
@@ -74,6 +76,7 @@ internal static class StartupAdvisor
             Fit=basalt,Draft="off",Effort="default",MaxTokens=Math.Clamp(p.MaxTokens,1,context*512)};
         string reason=discrete&&graphics==null?"显存余量未上报，无法判断能否装入。建议先单路测试。":
             constrained?"余量偏紧，整包可能无法常驻。先释放其他负载，再用单路短上下文测试。":
+            reserved>0?$"按系统可用内存和预留显存余量估算，预留显存可用预算 {reserved:N1} GiB。动态共享只计一次。":
             shared?"共享显存只计一次，按系统可用内存和提交余量从单路起步。":
             cpu?"CPU 后端仅使用系统内存预算，从单路短上下文起步。":
             context==32?"可用余量较宽，先用单路 32K，再按实测增加并发。":"为缓存和运行时预留空间，先用单路 8K。";

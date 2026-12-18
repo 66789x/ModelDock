@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -40,23 +41,117 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
             if (!Directory.Exists(root) || (File.GetAttributes(root)&FileAttributes.ReparsePoint)!=0) return null;
             return Directory.EnumerateDirectories(root)
                 .Where(x => (File.GetAttributes(x)&FileAttributes.ReparsePoint)==0 && !Path.GetFileName(x).StartsWith('.'))
-                .OrderByDescending(x => Version.TryParse(Path.GetFileName(x),out var v)?v:new Version())
+                .OrderByDescending(x => Version.TryParse(Path.GetFileName(x).TrimStart('v','V'),out var v)?v:new Version())
                 .FirstOrDefault(dir => ContextFiles.All(x => File.Exists(Path.Combine(dir,x))));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    static string BasaltRoot(string exe) => Path.GetDirectoryName(Path.GetDirectoryName(exe))!;
+    static string BasaltRoot(string exe)
+    {
+        var dir=new DirectoryInfo(Path.GetDirectoryName(exe)!);
+        return dir.Name.Equals("bin",StringComparison.OrdinalIgnoreCase) && dir.Parent!=null ? dir.Parent.FullName : dir.FullName;
+    }
     static string BasaltPython(string exe) => Path.Combine(BasaltRoot(exe),".venv","Scripts","python.exe");
+
+    // Read headers only. Discovery must not run an executable or load any of its DLLs.
+    static bool WindowsX64(string path)
+    {
+        try
+        {
+            using var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            var headers=new PEHeaders(stream);
+            return headers.IsExe && !headers.IsDll && headers.CoffHeader.Machine==Machine.Amd64 &&
+                headers.PEHeader is { Magic:PEMagic.PE32Plus, Subsystem:Subsystem.WindowsGui or Subsystem.WindowsCui } &&
+                headers.SectionHeaders.Length>0 && headers.SectionHeaders.All(section=>
+                    section.SizeOfRawData>=0 && section.PointerToRawData>=0 &&
+                    (long)section.PointerToRawData+section.SizeOfRawData<=stream.Length);
+        }
+        catch(Exception e) when(e is BadImageFormatException or IOException or ArgumentException or OverflowException) { return false; }
+    }
+
+    static bool Present(string path) => new FileInfo(path) is { Exists:true, Length:>0 };
+
+    static string? PackageIssue(EngineInfo engine,string? terminal)
+    {
+        string exe=engine.Path;
+        string dir=Path.GetDirectoryName(exe)!;
+        static bool Managed(string path)=>File.Exists(Path.Combine(path,"ModelDock.release.json"));
+        try
+        {
+            if(!WindowsX64(exe)) return "主程序损坏或不是 Windows x64 程序";
+            switch(engine.Kind)
+            {
+                case "Basalt":
+                    string root=BasaltRoot(exe);
+                    if(!Present(Path.Combine(root,"serve","server.py"))) return "缺少 Basalt 服务脚本";
+                    if(!WindowsX64(BasaltPython(exe))) return "专用 Python 缺失或损坏";
+                    // External installations can use their own CUDA and Python dependencies.
+                    if(!Managed(root)) return null;
+                    if(!Present(Path.Combine(root,".venv","Lib","site-packages","numpy","__init__.py"))) return "缺少 NumPy 依赖";
+                    if(!Present(Path.Combine(dir,"cublas64_13.dll")) || !Present(Path.Combine(dir,"cublasLt64_13.dll")))
+                        return "缺少 cuBLAS 13 运行库";
+                    break;
+                case "Strata":
+                    if(terminal==null || !Present(Path.Combine(terminal,"serve","server.py")) ||
+                        !WindowsX64(Path.Combine(terminal,"python","python.exe"))) return "Terminal 或专用 Python 缺失或损坏";
+                    if(Path.GetFileName(exe).Equals("strata.exe",StringComparison.OrdinalIgnoreCase))
+                    {
+                        if(!Present(Path.Combine(dir,"engine-component.json"))) return "缺少推理组件清单";
+                        if(!Present(Path.Combine(terminal,"setup.py")) || !Present(Path.Combine(terminal,"strata_control","qwen4_family.py")))
+                            return "缺少 Strata Control 模块";
+                        if(Directory.GetParent(terminal)?.Parent is {} suite && Managed(suite.FullName) &&
+                           (!Present(Path.Combine(terminal,"BUNDLE.json")) || !Present(Path.Combine(terminal,"tools","qwen4_strata_to_gguf.py"))))
+                            return "缺少 Control 清单或转换工具";
+                    }
+                    break;
+                case "Gufo":
+                    try { GufoEngine.CheckPackage(dir); }
+                    catch(InvalidDataException) { return "缺少 HIP 运行库或内核"; }
+                    break;
+                case "llama.cpp":
+                    if(engine.Backend=="CUDA" && Managed(dir) && (!Directory.EnumerateFiles(dir,"cudart*.dll").Any(Present) ||
+                        !Directory.EnumerateFiles(dir,"cublas*.dll").Any(Present))) return "缺少 CUDA Runtime 或 cuBLAS";
+                    break;
+            }
+            return null;
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) { return "无法读取引擎组件"; }
+    }
+
+    static EngineInfo Inspect(string exe,bool shared)
+    {
+        string kind=Path.GetFileName(exe).ToLowerInvariant() switch {
+            "basalt.exe"=>"Basalt","gufo.exe"=>"Gufo","llama-server.exe"=>"llama.cpp",_=>"Strata"
+        };
+        var dir=new DirectoryInfo(kind=="Basalt"?BasaltRoot(exe):Path.GetDirectoryName(exe)!);
+        // Only use the installation's own folder. A parent named "CPU" or "ship" says nothing about this build.
+        string folder=dir.Name.Equals("bin",StringComparison.OrdinalIgnoreCase) && dir.Parent!=null ? dir.Parent.Name : dir.Name;
+        string version=kind=="llama.cpp"
+            ?Regex.Match(folder,@"(?i)(?<![a-z0-9])b\d{3,10}(?!\d)").Value.ToLowerInvariant()
+            :Regex.Match(folder,@"(?i)\d+(?:\.\d+){2,3}(?:-rc[\d.]*)?").Value;
+        string backend=kind switch {
+            "Basalt"=>"CUDA","Gufo"=>"HIP",
+            _=>Regex.Match(folder,@"(?i)(?:^|[-_. ])(hip|rocm|vulkan|cuda|cpu)(?=$|[-_. 0-9])").Groups[1].Value.ToLowerInvariant() switch {
+                "hip" or "rocm"=>"HIP","vulkan"=>"Vulkan","cuda"=>"CUDA","cpu"=>"CPU",_=>"自动"
+            }
+        };
+        string? terminal=kind=="Strata"?Terminal(exe):null;
+        string? note=terminal!=null?"Terminal "+Path.GetFileName(terminal):kind=="Gufo"?"Strix Halo · gfx1151":null;
+        var item=new EngineInfo(kind,version==""?"未知版本":version,exe,backend,note);
+        return item with { Shared=shared, Issue=PackageIssue(item,terminal) };
+    }
 
     public static IReadOnlyList<EngineInfo> Scan(string root)
     {
         var found = new Dictionary<string,EngineInfo>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool shared=DefaultFolders.IsShared(root);
         ScanFolder(root,0);
         return found.Values.OrderBy(x=>x.Kind switch {"Basalt"=>0,"Strata"=>1,_=>2})
+            .ThenBy(x=>x.Issue!=null)
             .ThenByDescending(x=>Version.TryParse(x.Version,out var v)?v:new Version())
-            .ThenByDescending(x=>x.Kind=="llama.cpp" && int.TryParse(x.Version.TrimStart('b','B'),out var n)?n:0)
+            .ThenByDescending(x=>x.Kind=="llama.cpp" && long.TryParse(x.Version.TrimStart('b','B'),out var n)?n:0)
             .ThenByDescending(x=>x.Version,StringComparer.OrdinalIgnoreCase).ToArray();
 
         void ScanFolder(string path,int depth)
@@ -71,31 +166,8 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
                     var exe=Path.Combine(dir,name);
                     if (!File.Exists(exe) || (File.GetAttributes(exe)&FileAttributes.ReparsePoint)!=0) continue;
                     if(name=="strata.exe" && (File.Exists(Path.Combine(dir,"strata-q4-lite.exe")) ||
-                       !File.Exists(Path.Combine(dir,"engine-component.json")) ||
-                       new DirectoryInfo(dir).Parent?.Parent?.Name!="q4_lite")) continue;
-                    bool ba=name=="basalt.exe", st=name is "strata-q4-lite.exe" or "strata.exe", gu=name=="gufo.exe";
-                    string source = ba? BasaltRoot(exe) : dir;
-                    string folder=Path.GetFileName(source);
-                    var m = Regex.Match(folder, ba||st||gu?@"\d+\.\d+\.\d+(?:-rc[\d.]*)?":@"(?i)b\d{3,}");
-                    if(gu)
-                    {
-                        string detail="Strix Halo · gfx1151";
-                        try { GufoEngine.CheckPackage(dir); }
-                        catch(InvalidDataException) { detail="缺少 HIP 运行库或内核"; }
-                        found[exe]=new("Gufo",m.Success?m.Value:"未知版本",exe,"HIP",detail);
-                        continue;
-                    }
-                    string lower=dir.ToLowerInvariant();
-                    string backend=ba?"CUDA":lower.Contains("hip")||lower.Contains("rocm")?"HIP":
-                        lower.Contains("vulkan")?"Vulkan":lower.Contains("cuda")?"CUDA":lower.Contains("cpu")?"CPU":"自动";
-                    string? note=null;
-                    if (ba && !File.Exists(BasaltPython(exe))) note="缺少专用 Python 环境";
-                    else if (st)
-                    {
-                        var term=Terminal(exe);
-                        note=term==null?"缺少 Strata Terminal 及其 Python":"Terminal "+Path.GetFileName(term);
-                    }
-                    found[exe]=new(ba?"Basalt":st?"Strata":"llama.cpp",m.Success?m.Value:folder,exe,backend,note);
+                       !string.Equals(new DirectoryInfo(dir).Parent?.Parent?.Name,"q4_lite",StringComparison.OrdinalIgnoreCase))) continue;
+                    found[exe]=Inspect(exe,shared);
                 }
                 foreach(var child in Directory.EnumerateDirectories(dir))
                 {
@@ -114,15 +186,16 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
         if (p.Port is <1 or >65535 || p.Parallel is <1 or >64 || p.ContextK is <2 or >1024 || p.Gpu is <0 or >63)
             throw new ArgumentOutOfRangeException(nameof(p),"端口、上下文、并发或 GPU 编号超出支持范围。");
         if (!Regex.IsMatch(p.Alias,@"\A[A-Za-z0-9._-]{1,100}\z")) throw new ArgumentException("模型 ID 仅支持字母、数字、点、短横线或下划线。");
+        Require(p.Engine.Path,"引擎主程序");
+        if(PackageIssue(p.Engine,p.Engine.Kind=="Strata"?Terminal(p.Engine.Path):null) is string problem)
+            throw new InvalidDataException(problem);
         if (!EngineHost.Compatible(p.Model,p.Engine)) throw new ArgumentException("选择的模型包与引擎不匹配。");
         if(p.Engine.Kind=="Gufo")
         {
-            Require(p.Engine.Path,"gufo.exe");
             Require(p.Model.Path,"GGUF 主权重");
             if(!p.Model.Path.EndsWith(".gguf",StringComparison.OrdinalIgnoreCase) ||
                !Path.GetFileName(p.Engine.Path).Equals("gufo.exe",StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("请选择 Gufo 与兼容的 GGUF 主权重。");
-            GufoEngine.CheckPackage(Path.GetDirectoryName(p.Engine.Path)!);
             if(GufoEngine.HardwareIssue() is string issue) throw new PlatformNotSupportedException(issue);
             _=GufoEngine.Arguments(p);
             return;
@@ -135,14 +208,12 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
             "llama.cpp"=>(".gguf","llama-server.exe"),
             _=>throw new NotSupportedException("当前引擎类型未适配。")
         };
-        Require(p.Engine.Path,exe);
         Require(p.Model.Path,"主权重");
         if (!p.Model.Path.EndsWith(extension,StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(Path.GetFileName(p.Engine.Path),exe,StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("引擎可执行文件或模型包扩展名不匹配。");
         if(p.Engine.Kind=="Basalt")
         {
-            Require(BasaltPython(p.Engine.Path),"Basalt 专用 Python");
             if (p.KV=="q4") throw new ArgumentException("Basalt 缓存请选择 INT8、NVFP4 或 FP16。");
         }
         else
@@ -157,7 +228,6 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
                 if (p.Draft=="dflash2") throw new ArgumentException("此 Strata 适配器尚未配置 DFlash2，请选自动或 MTP。");
                 if(IsMain(p)) _=RawTokenizer(p.Model);
                 else _=Tokenizer(p.Model);
-                if (Terminal(p.Engine.Path)==null) throw new FileNotFoundException("未找到 Strata 服务组件，请检查 Terminal 和配套 Python。");
             }
             else if (p.KV=="nvfp4" || p.Draft is "mtp" or "dflash2")
                 throw new ArgumentException("llama.cpp 请选 INT8、Q4 或 FP16 缓存，并将推测解码设为自动或关闭。");

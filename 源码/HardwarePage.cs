@@ -10,6 +10,34 @@ using static ModelDock.Ui;
 namespace ModelDock;
 public partial class Shell {
  readonly List<Action<Hardware.Info>> readings=[];
+ static string MemorySize(double? gib)=>gib switch{
+  null=>"未上报",
+  >0 and <1=>$"{gib*1024:0.#} MiB",
+  _=>$"{gib:0.##} GiB"
+ };
+ static string MemoryPair(double? used,double? limit)=>limit is not >0
+  ?used.HasValue?MemorySize(used)+" 已用":"未上报"
+  :used.HasValue?MemorySize(used)+"  /  "+MemorySize(limit):"占用未上报  /  "+MemorySize(limit);
+ void UpdateDeviceMeters(Hardware.Info i){
+  GpuName.Text=GpuLabel(i.Gpu);GpuName.ToolTip=i.Gpu;
+  static string Compact(double? used,double? limit){
+   if(limit is not >0)return used.HasValue?MemorySize(used):"—";
+   if(limit<1)return (used.HasValue?$"{used*1024:0}":"—")+$" / {limit*1024:0} MiB";
+   return (used.HasValue?$"{used:0.#}":"—")+$" / {limit:0.#} GiB";
+  }
+  bool dynamicOnly=i.Shared&&i.Vram<=0;
+  double? cap=dynamicOnly?i.SharedLimit:i.Vram,used=dynamicOnly?i.SharedUsed:i.Vused;
+  VramTitle.Text=dynamicOnly?"共享":i.Shared?"预留":"显存";
+  VramLabel.Text=Compact(used,cap);
+  VramLabel.ToolTip=(i.Shared?"预留显存  ":"专用显存  ")+MemoryPair(i.Vused,i.Vram)
+   +(i.Shared?"\n动态共享  "+MemoryPair(i.SharedUsed,i.SharedLimit)+"\n共享额度来自系统内存。":"");
+  VramBar.Set(cap>0&&used.HasValue?used.Value/cap.Value:0);
+  RamLabel.Text=i.Ram>0?Compact(i.Used,i.Ram):"—";
+  RamLabel.ToolTip="Windows 已用 / 总量  "+MemoryPair(i.Ram>0?i.Used:null,i.Ram)+"\n物理安装  "+MemorySize(i.InstalledRam);
+  RamBar.Set(i.Ram>0?i.Used/i.Ram:0);
+  InstalledRamLabel.Text="已安装内存  "+MemorySize(i.InstalledRam);
+  InstalledRamLabel.Visibility=i.Shared||i.InstalledRam-i.Ram>=1?Visibility.Visible:Visibility.Collapsed;
+ }
  void RefreshHardware(){
   if(info==null)return;
   foreach(var repaint in readings)repaint(info);
@@ -67,35 +95,52 @@ public partial class Shell {
    T(gpu?$"GPU {info?.Index}    /    驱动  {info?.Driver}":$"CPU    /    {Environment.ProcessorCount} 个逻辑处理器",12,Muted).At(labels).Margin=new(0,4,0,0);
    var content=new StackPanel{Margin=new(20,13,20,20)}.At(body);
    var stats=Columns(-1,-1,-1).At(content);
-   if(gpu){
+   bool showShared=gpu&&info?.Shared==true;
+   if(gpu&&!showShared){
     Value(stats,0,"GPU 利用率",i=>Unit(i.GpuLoad,"%"),Accent);
     Value(stats,1,"温度",i=>Unit(i.Temp," °C"));
     Value(stats,2,"功耗",i=>Unit(i.Watts," W"));
-   }else{
+   }else if(!gpu){
     Value(stats,0,"CPU 利用率",i=>Unit(i.CpuLoad,"%"),Blue);
-    Value(stats,1,"可用内存",i=>Unit(i.Ram-i.Used," GiB","N1"));
+    Value(stats,1,"当前可用",i=>i.Ram>0?Unit(i.Ram-i.Used," GiB","N1"):"—");
     Value(stats,2,"提交余量",i=>Unit(i.CommitLeft," GiB","N1"));
     stats.ToolTip="提交余量是 Windows 可用的提交额度，含分页文件";
    }
-   Divider(content,15);
-   var usage=Columns(-1,0).At(content);
-   T(gpu?(info?.Shared==true?"共享内存":"专用显存"):"系统内存",13,Gray,true).At(usage);
-   var total=T("—",14,Ink,true).At(usage,1);
-   var bar=new Meter{Height=8,Color=gpu?Accent:Paint("#598FF0"),Margin=new(0,11,0,10)}.At(content);
-   var caption=T(gpu?"整卡占用，含桌面和其他程序":"系统物理内存",12,Muted).At(content);
-   readings.Add(i=>{
-    var capacity=gpu?i.Vram:i.Ram;
-    double? used=gpu?i.Vused:i.Used;
-    total.Text=used.HasValue?$"{used:N2}  /  {capacity:N2} GiB":i.Shared?"与系统共用":"未上报";
-    bar.Set(capacity>0?(used??0)/capacity:0);
-    if(gpu&&i.Shared)caption.Text="显存与系统内存共用，容量不可相加";
-    if(!gpu)caption.Text=$"系统提交上限  {i.Commit:N1} GiB    ·    含分页文件";
-   });
+   void MemoryRow(string title,Func<Hardware.Info,double?> usage,Func<Hardware.Info,double?> limit,Brush color){
+    var row=Columns(-1,0).At(content);
+    T(title,13,Gray,true).At(row);
+    var label=T("—",14,Ink,true).At(row,1);
+    var bar=new Meter{Height=8,Color=color,Margin=new(0,10,0,10)}.At(content);
+    readings.Add(i=>{
+     var used=usage(i);var capacity=limit(i);
+     label.Text=MemoryPair(used,capacity);
+     bar.Visibility=capacity>0&&used.HasValue?Visibility.Visible:Visibility.Hidden;
+     bar.Set(capacity>0&&used.HasValue?used.Value/capacity.Value:0);
+    });
+   }
+   if(!showShared)Divider(content,15);
+   if(gpu){
+    MemoryRow(showShared?"预留显存 · 已用 / 总量":"专用显存 · 已用 / 总量",i=>i.Vused,i=>i.Vram,Accent);
+    if(showShared){
+     Divider(content,8);
+     MemoryRow("动态共享 · 已用 / 上限",i=>i.SharedUsed,i=>i.SharedLimit,Blue);
+    }
+    T(showShared?"动态共享按需使用系统内存，额度不计入额外容量。":"整卡占用，含桌面和其他程序",12,Muted).At(content);
+   }else{
+    MemoryRow("系统内存 · 已用 / 总量",i=>i.Ram>0?i.Used:null,i=>i.Ram,Paint("#598FF0"));
+    var physical=T("—",13,Gray,true).At(content);
+    var caption=T("—",12,Muted).At(content);caption.Margin=new(0,5,0,0);
+    readings.Add(i=>{
+     physical.Text="物理安装  "+MemorySize(i.InstalledRam)+(i.Ram>0&&i.InstalledRam>=i.Ram?
+      "    ·    硬件等预留  "+MemorySize(i.InstalledRam-i.Ram):"");
+     caption.Text=i.Commit>0?$"系统提交上限  {i.Commit:N1} GiB    ·    含分页文件":"系统提交上限未上报";
+    });
+   }
   }
   Device(true);Device(false);
   StartupSuggestions(list);
   var storage=Sheet(list,"模型存储","\uEDA2",Blue,"#EAF2FF",settings.Roots.Length+" 个扫描位置");
-  if(settings.Roots.Length==0)Item(storage,"暂无扫描位置","",B("添加位置",library.ManageRoots,"Soft"));
+  if(settings.Roots.Length==0)Item(storage,"暂无扫描位置","",B("添加目录",library.ImportFolders,"Soft"));
   int index=0;
   foreach(var root in settings.Roots){
    if(index++!=0)Divider(storage);
@@ -156,7 +201,7 @@ public partial class Shell {
   var reason=T("",12,Muted).At(advice);reason.Margin=new(0,6,0,0);
   reason.TextWrapping=TextWrapping.Wrap;
   Button apply=null!;
-  string? gufoIssue=selected.Engine.Kind=="Gufo"?EngineHost.GufoHardwareIssue():null;
+  string? gufoIssue=selected.Engine.Kind=="Gufo"?gufoHardwareIssue:null;
   StartAdvice? last=null;
   apply=B("应用到运行页",Apply,"Soft").At(header,3);
   void Update(Hardware.Info? device){

@@ -34,6 +34,8 @@
 
 ## 快速开始
 
+**源码版 1.6.1**　默认使用程序旁的 `models` 和 `engines`，首次运行自动检查目录并创建桌面快捷方式。扫描位置可以直接添加和移除。运行页提供 128K 与 256K 两个内置方案。下方下载链接仍指向已公开的 1.6.0，构建新版请参阅[构建与测试](docs/development.md)。
+
 **首次使用**　[下载 Windows x64 完整包](https://github.com/66789x/ModelDock/releases/download/v1.6.0/ModelDock-1.6.0-win-x64.zip)，全部解压到可写目录。保留 `ModelDock.exe` 和同级的 `程序` 文件夹，双击 `ModelDock.exe` 启动。
 
 **已有便携版**　先从托盘菜单选择「直接退出」，备份 `数据` 文件夹，再按 [升级说明](https://github.com/66789x/ModelDock/releases/tag/v1.6.0) 覆盖程序文件。

@@ -100,6 +100,7 @@ partial class Checks
         }
         void Await(Task task){while(!task.IsCompleted){Flush();Thread.Sleep(5);}task.GetAwaiter().GetResult();}
         BrowseChecks(Flush);
+        LocationChecks(Await);
         var holder=new Border{Child=library.View,Background=new SolidColorBrush(Color.FromRgb(248,250,251)),UseLayoutRounding=true};
         library.SetDevice("NVIDIA GeForce RTX 5070 Ti",64,16);
         holder.SetValue(TextElement.FontFamilyProperty,app.FindResource("UI"));
@@ -113,7 +114,9 @@ partial class Checks
             using var stream=File.Create(Path.Combine(folder,name+".png"));encoder.Save(stream);
         }
         object Field(string name)=>typeof(LibraryController).GetField(name,BindingFlags.NonPublic|BindingFlags.Instance)!.GetValue(library)!;
-        Await(library.ScanAsync(new[]{FixtureFolder},default));
+        string[] roots=[FixtureFolder,Path.Combine(FixtureFolder,"已断开的移动硬盘")];
+        library.SetRoots(roots);
+        Await(library.ScanAsync(roots,default));
         var rows=(ListBox)Field("packRows");
         if(rows.SelectedItem is ModelIndex.PackInfo item)
             library.SetPlan(null,new(item.Model,new(item.Model.Kind,"fixture","")));
@@ -133,6 +136,12 @@ partial class Checks
             int spins=0;
             while((Field("lookup")!=null||Field("manifestLookup")!=null)&&spins++<7500){Flush();Thread.Sleep(10);}
             Require(((ListBox)Field("repoList")).Items.Count>0,"automatic popular models on first online visit");
+            var previous=Field("popular");
+            ((Button)((Border)Field("scanButton")).Child).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            spins=0;
+            while((Field("lookup")!=null||Field("manifestLookup")!=null)&&spins++<7500){Flush();Thread.Sleep(10);}
+            Require(Field("popular") is HubPage fresh&&fresh.Rows.Length>0&&!ReferenceEquals(previous,fresh)
+                &&((ListBox)Field("repoList")).Items.Count>0,"online refresh button retrieves new public results");
             Draw("搜索初始");Draw("小屏热门",935,640);
             ((TextBox)Field("query")).Text="Qwen4-35B-A3B";
             Await((Task)typeof(LibraryController).GetMethod("SearchAsync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(library,null)!);

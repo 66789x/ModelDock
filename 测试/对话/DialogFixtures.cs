@@ -98,15 +98,20 @@ public sealed partial class WorkloadController
         if(!loaded)throw new Exception("historical load did not complete");
         if(mode==0)
         {
+            if(records.Count!=0 || candidate!=null) throw new Exception("fresh profile loaded records");
+            Add(Check.TestReports());
             graphMetric=2;
-            if(baseline?.Method==BenchRecord.Legacy && Math.Round(ReadMetric(baseline,"short")!.Value,2)!=2.55)
+            if(baseline==null || candidate==null || Math.Round(ReadMetric(baseline,"short")!.Value,2)!=2.55)
                 throw new Exception("latency");
+            if(Different(baseline,candidate)==null || BuildMarkdown(Showing()).Contains(" KV"))
+                throw new Exception("missing metadata treated as known settings");
+            Console.WriteLine("PASS  clean benchmark history, imported CSV reports omit unavailable runtime parameters");
             DrawBench();
         }
         if(mode==1)
         {
             graphMetric=1;
-            if(candidate?.Method==BenchRecord.Legacy && Math.Round(ReadMetric(candidate,"long")!.Value,2)!=15488.47)
+            if(ReadMetric(candidate,"long")!=16384)
                 throw new Exception("prefill rate");
             DrawBench();
         }
@@ -127,9 +132,9 @@ public sealed partial class WorkloadController
             SetBenchBusy(false);
             Console.WriteLine("PASS  first benchmark keeps stop action visible");
         }
-        if(mode==4 && File.Exists(BenchRecord.Source))
+        if(mode==4)
         {
-            var a=BenchRecord.Import(BenchRecord.Source)[0];
+            var a=Check.TestReports()[0] with {Method="ModelDock-v1",Plan=new(new("Example","demo.gguf","llama.cpp"),new("llama.cpp","test",""))};
             var b=a with { Device="other" };
             if(Different(a,b)==null || Different(a,a)!=null)throw new Exception("device comparison");
             Add(new[]{a with {Samples=a.Samples.Take(1).ToArray()}});

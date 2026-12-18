@@ -91,7 +91,7 @@ public partial class Shell {
   monitor.ToolTip="显示或隐藏置顶的速度和并发监控条";
   Rule(main);
   var currentPlan=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-  var profile=T(settings.Selected??"自定义",12,Muted).At(currentPlan);profile.MaxWidth=126;
+  var profile=T(settings.Selected??ProfileLabel(draft),12,Muted).At(currentPlan);profile.MaxWidth=126;
   arrow.At(currentPlan).Margin=new(7,0,0,0);
   void Switch(bool profiles){
    main.Visibility=profiles?Visibility.Collapsed:Visibility.Visible;choices.Visibility=profiles?Visibility.Visible:Visibility.Collapsed;

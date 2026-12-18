@@ -17,9 +17,8 @@ internal sealed record BenchEntry(string Group, string Test, int Lane, Completio
 internal sealed record BenchRecord(string Title, string Device, DateTimeOffset Created, RunPlan Plan,
     BenchEntry[] Samples, string Method = "ModelDock-v1")
 {
-    public const string Legacy = "Basalt-20261218";
-    public static string Source => Path.Combine(DefaultFolders.Engines, "Basalt", "对比测试", "20261218-073-080", "明细.csv");
-    const string LegacyDigest = "65733B6DD86C3A4F9466A908FE3EDFB882C0BDBFA98F50A7090224AA6DBE2059";
+    const string Legacy = "Basalt-CSV";
+    internal bool Unlinked => Method==Legacy && Plan.Model.Path.Length==0;
     public string Version => Plan.Engine.Kind + " " + Plan.Engine.Version +
         (string.IsNullOrEmpty(Plan.Engine.Backend) ? "" : " · " + Plan.Engine.Backend);
     public override string ToString() => $"{Created.LocalDateTime:MM-dd HH:mm}  ·  {Version}  ·  {Title}";
@@ -30,11 +29,7 @@ internal sealed record BenchRecord(string Title, string Device, DateTimeOffset C
         if (file.Length > 4_194_304) throw new InvalidDataException("性能文件过大，请选择小于 4 MiB 的记录。");
         byte[] bytes = File.ReadAllBytes(path);
         if (file.Extension.Equals(".csv", StringComparison.OrdinalIgnoreCase))
-        {
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != LegacyDigest)
-                throw new InvalidDataException("这不是本机原版 Basalt 对测明细。请导入 ModelDock 导出的 JSON 或原始 74 条明细 CSV。");
-            return ReadLegacy(bytes);
-        }
+            return ReadLegacy(bytes,file.LastWriteTimeUtc);
         var items = JsonSerializer.Deserialize<BenchRecord[]>(bytes);
         if (items is null || items.Length is < 1 or > 20) throw new InvalidDataException("未找到可导入的记录。");
         return items.Select(Validate).ToArray();
@@ -42,6 +37,10 @@ internal sealed record BenchRecord(string Title, string Device, DateTimeOffset C
 
     static BenchRecord Validate(BenchRecord? item)
     {
+        // Older JSON exports used a dated method identifier for Basalt CSV imports.
+        if(item?.Method is string method && method.StartsWith("Basalt-",StringComparison.Ordinal) &&
+           DateOnly.TryParseExact(method.AsSpan(7),"yyyyMMdd",CultureInfo.InvariantCulture,DateTimeStyles.None,out _))
+            item=item with {Method=Legacy};
         if (item?.Samples is null || item.Samples.Length is < 1 or > 500 || item.Title is not { Length: >0 and <=512 } ||
             item.Device is not { Length: >0 and <=512 } ||
             item.Method is not (Legacy or "ModelDock-v1") || item.Plan?.Model?.Path is null ||
@@ -81,25 +80,33 @@ internal sealed record BenchRecord(string Title, string Device, DateTimeOffset C
         return item with { Plan = p with { Model = model, Engine = engine } };
     }
 
-    static BenchRecord[] ReadLegacy(byte[] bytes)
+    // The original CSV has measurements for groups A and B, but no model, device or runtime configuration.
+    static BenchRecord[] ReadLegacy(byte[] bytes,DateTimeOffset fileTime)
     {
-        const string name = "Qwen4-35B-A3B   /   SC117 · NVFP4";
-        string path = Path.Combine(DefaultFolders.Models, "qwen4-35b-a3b", "Basalt-NVFP4-SC117", "Qwen4-35B-A3B-abliterated-NVFP4.basalt");
-        var model = new ModelPack(name, path, "Basalt");
-        var lines = Encoding.UTF8.GetString(bytes).Split('\n',StringSplitOptions.RemoveEmptyEntries)
-            .Skip(1).Select(line => line.Trim().Split(',')).ToArray();
-        return new[] { "A", "B" }.Select(prefix =>
+        const string header="run,case,client,prompt,cache,output,read_ms,gen_ms,read_tps,gen_tps,wall_s,batch_s,batch_tps,prompt_sha256";
+        static InvalidDataException Invalid() => new("请导入符合 Basalt 对测格式的明细 CSV，或 ModelDock 导出的 JSON。");
+        using var reader=new StringReader(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+        if(reader.ReadLine()!=header)throw Invalid();
+        var groups=new Dictionary<char,List<BenchEntry>> { ['A']=[], ['B']=[] };
+        while(reader.ReadLine() is string line)
         {
-            var plan = new RunPlan(model, new EngineInfo("Basalt", prefix=="A"?"0.7.3":"0.8.0","","CUDA"), Effort:"none");
-            var data = lines.Where(x => x[0].StartsWith(prefix,StringComparison.Ordinal)).Select(x =>
-            {
-                int N(int i) => int.Parse(x[i], CultureInfo.InvariantCulture);
-                double D(int i) => double.Parse(x[i], CultureInfo.InvariantCulture);
-                return new BenchEntry(x[0]+"-"+x[1], x[1].TrimEnd('0','1','2'), N(2),
-                    new(N(3),N(4),N(5),D(6),D(7),null,D(10)*1000,"length"), D(11)*1000, x[13]);
-            }).ToArray();
-            return new BenchRecord(name, "RTX 5070 Ti  16 GB     /     驱动 621.47",
-                new DateTimeOffset(2026,12,18,0,0,0,TimeSpan.FromHours(8)), plan, data, Legacy);
+            if(string.IsNullOrWhiteSpace(line))continue;
+            if(line.Length>1024)throw Invalid();
+            var x=line.Split(',');
+            if(x.Length!=14 || x[0].Length==0 || !groups.TryGetValue(x[0][0],out var group) || group.Count>=500 ||
+               !x[0].All(char.IsAsciiLetterOrDigit) || x[13].Length!=64 || !x[13].All(char.IsAsciiHexDigit))throw Invalid();
+            int N(int i) => int.TryParse(x[i],NumberStyles.None,CultureInfo.InvariantCulture,out int n)?n:throw Invalid();
+            double D(int i) => double.TryParse(x[i],NumberStyles.Float,CultureInfo.InvariantCulture,out double d)
+                && double.IsFinite(d) && d>=0 && d<=86400000 ? d : throw Invalid();
+            if(N(2) is <1 or >64 || N(4)>N(3))throw Invalid();
+            group.Add(new(x[0]+"-"+x[1],x[1].TrimEnd('0','1','2'),N(2),
+                new(N(3),N(4),N(5),D(6),D(7),null,D(10)*1000,"未知"),D(11)*1000,x[13]));
+        }
+        return groups.Select(pair=>
+        {
+            const string name="Basalt 对测明细";
+            var plan=new RunPlan(new(name,"","Basalt"),new("Basalt",pair.Key+" 组",""),Alias:"report");
+            return Validate(new(name,"设备未记录",fileTime,plan,pair.Value.ToArray(),Legacy));
         }).ToArray();
     }
 
@@ -117,12 +124,16 @@ internal sealed record BenchRecord(string Title, string Device, DateTimeOffset C
     }
 
     public static string Json(BenchRecord[] items) => JsonSerializer.Serialize(items.Select(ReportOnly), new JsonSerializerOptions { WriteIndented = true });
+    BenchRecord MapPath(Func<string,string> map) =>
+        this with {Plan=Plan with {Model=Plan.Model with {Path=map(Plan.Model.Path)}}};
+    public static IEnumerable<BenchRecord> ReadHistory(string path) =>
+        Import(path).Select(record=>record.MapPath(DefaultFolders.ToLocal)).ToArray();
     public string Save(string folder)
     {
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder,$"{DateTime.UtcNow:yyyyMMdd-HHmmssfff}-{Guid.NewGuid():N}.json");
         var tmp = path + ".part";
-        File.WriteAllText(tmp, Json(new[] { this }));
+        File.WriteAllText(tmp, Json([MapPath(DefaultFolders.ToStored)]));
         File.Move(tmp,path);
         return path;
     }

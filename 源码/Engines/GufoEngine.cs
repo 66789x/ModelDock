@@ -35,16 +35,17 @@ internal static class GufoEngine
 
     public static void CheckPackage(string folder)
     {
-        if(!File.Exists(Path.Combine(folder,"gufo.exe")) ||
-           !Directory.EnumerateFiles(folder,"amdhip64*.dll").Any() ||
-           !File.Exists(Path.Combine(folder,"rocblas.dll")) ||
-           !File.Exists(Path.Combine(folder,"hipblas.dll")) ||
+        static bool Present(string path)=>new FileInfo(path) is { Exists:true, Length:>0 };
+        if(!Present(Path.Combine(folder,"gufo.exe")) ||
+           !Directory.EnumerateFiles(folder,"amdhip64*.dll").Any(Present) ||
+           !Present(Path.Combine(folder,"rocblas.dll")) ||
+           !Present(Path.Combine(folder,"hipblas.dll")) ||
            !HasKernels("hipblaslt") || !HasKernels("rocblas"))
             throw new InvalidDataException("缺少 Gufo HIP 运行库或 gfx1151 内核，请完整解压官方 Windows x64 包。");
         bool HasKernels(string name)
         {
             var dir=Path.Combine(folder,name,"library","gfx1151");
-            return Directory.Exists(dir) && Directory.EnumerateFiles(dir,"*.hsaco").Any();
+            return Directory.Exists(dir) && Directory.EnumerateFiles(dir,"*.hsaco").Any(Present);
         }
     }
 

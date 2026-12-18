@@ -8,28 +8,53 @@ using static ModelDock.Ui;
 
 namespace ModelDock;
 public partial class Shell {
- int starredCount;
- void BindProfiles(RunPlan p,string? title){
-  var entries=new List<ComboBoxItem>();var keys=new List<string>();
-  void Add(string label,string key="",bool star=false){
+ // A built-in changes only the context. Saved profiles retain their own keys, even for identical labels.
+ sealed record ContextProfile(string Label,int ContextK);
+ static readonly ContextProfile[] ContextProfiles=[new("默认方案 · 128K",128),new("常用方案 · 256K",256)];
+ static ContextProfile? FixedProfile(RunPlan? p)=>p is {FollowCC:false}
+  ? ContextProfiles.FirstOrDefault(item=>item.ContextK==p.ContextK) : null;
+ static string ProfileLabel(RunPlan? p)=>FixedProfile(p)?.Label??"自定义";
+ int initialContext=128;
+ void BindProfiles(RunPlan? p,string? title){
+  var entries=new List<ComboBoxItem>();
+  void Add(string label,object? choice=null,bool star=false){
    var text=T("",13,Ink,star);
    if(star)text.Inlines.Add(new Run("★  "){FontFamily=new("Segoe UI Symbol"),Foreground=Paint("#E1A124")});
    text.Inlines.Add(new Run(label));
-   var entry=new ComboBoxItem{Content=text,HorizontalContentAlignment=HorizontalAlignment.Left};
+   var entry=new ComboBoxItem{Content=text,Tag=choice,HorizontalContentAlignment=HorizontalAlignment.Left};
    text.HorizontalAlignment=HorizontalAlignment.Left;
    System.Windows.Automation.AutomationProperties.SetName(entry,label);
-   if(key!=""&&settings.Profiles.TryGetValue(key,out var profile))
+   if(choice is string key&&settings.Profiles.TryGetValue(key,out var profile))
     entry.ToolTip=$"{profile.Model.Name}\n{profile.Engine}   ·   {profile.ContextK}K   ·   {profile.Parallel} 路";
-   entries.Add(entry);keys.Add(key);
+   if(choice is ContextProfile preset)
+    entry.ToolTip=$"固定每路上下文为 {preset.ContextK}K，保留当前模型、引擎和其他参数";
+   entries.Add(entry);
   }
-  foreach(var key in settings.Profiles.Keys.Where(settings.Favorites.Contains))Add(key,key,true);
-  starredCount=entries.Count;
-  Add("自定义配置");
+  foreach(var key in settings.Profiles.Keys.Where(settings.Favorites.Contains))
+   Add(ContextProfiles.Any(x=>x.Label==key)||key=="自定义配置"?"我的方案   /   "+key:key,key,true);
+  foreach(var preset in ContextProfiles)Add(preset.Label,preset);
+  if(p!=null)Add("自定义配置");
   foreach(var (key,plan) in settings.Profiles)
-   if(!settings.Favorites.Contains(key)&&plan.Model.Path.Equals(p.Model.Path,StringComparison.OrdinalIgnoreCase))Add("我的方案   /   "+key,key);
-  profileKeys=keys.ToArray();
+   if(p!=null&&!settings.Favorites.Contains(key)&&plan.Model.Path.Equals(p.Model.Path,StringComparison.OrdinalIgnoreCase))Add("我的方案   /   "+key,key);
   Profiles.ItemsSource=entries;
-  Profiles.SelectedIndex=title!=null&&keys.IndexOf(title) is int i&&i>=0?i:starredCount;
+  if(p==null)Profiles.SelectedItem=entries.First(item=>item.Tag is ContextProfile preset&&preset.ContextK==initialContext);
+  else SelectProfile(p,title);
+ }
+ void SelectProfile(RunPlan p,string? title){
+  var items=Profiles.Items.Cast<ComboBoxItem>();
+  var saved=title==null?null:items.FirstOrDefault(item=>item.Tag is string key&&key==title);
+  var preset=FixedProfile(p);
+  Profiles.SelectedItem=saved??items.FirstOrDefault(item=>Equals(item.Tag,preset));
+ }
+ void ChooseProfile(int i){
+  if(i<0||i>=Profiles.Items.Count||Profiles.Items[i] is not ComboBoxItem item)return;
+  if(item.Tag is string key){UseProfile(key);return;}
+  if(item.Tag is ContextProfile preset){
+   if(draft==null){initialContext=preset.ContextK;return;}
+   SetPlan(draft with{ContextK=preset.ContextK,FollowCC=false},null);
+   return;
+  }
+  settings.Selected=null;Persist();UpdateStar();
  }
  void UpdateStar(){
   bool saved=draft!=null&&settings.Selected!=null&&settings.Profiles.ContainsKey(settings.Selected);
@@ -74,7 +99,7 @@ public partial class Shell {
   Notice(settings.Favorites.Contains(name)?"已收藏，方案已置顶":"已取消收藏，方案仍保留");
  }
  void RebindProfiles(){
-  if(draft!=null){changing=true;BindProfiles(draft,settings.Selected);changing=false;}
+  changing=true;BindProfiles(draft,settings.Selected);changing=false;
   UpdateStar();Persist();if(current==7)Navigate(7);
  }
  void RenameProfile(string name){

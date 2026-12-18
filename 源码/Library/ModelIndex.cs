@@ -13,14 +13,14 @@ namespace ModelDock;
 
 internal static class ModelIndex
 {
-    internal sealed record Entry(string Path,string Key,long Size,bool Images,int? Context=null,long VisionSize=0,long ConfigSize=0)
+    internal sealed record Entry(string Path,string Key,long Size,bool Images,int? Context=null,long VisionSize=0,long ConfigSize=0,string? ModelName=null)
     {
         public string Directory=>System.IO.Path.GetDirectoryName(Path)!;
         public string Name=>System.IO.Path.GetFileName(Path);
     }
     internal sealed record PackInfo(ModelPack Model,Entry[] Files,bool Images,string[] Aliases);
     internal sealed record Catalog(PackInfo[] Packs,int Paths,int Files,long Size,int Skipped);
-    internal sealed record Header(long Size,long Modified,bool Valid,bool Images,int? Context=null,long VisionSize=0,long ConfigSize=0);
+    internal sealed record Header(long Size,long Modified,bool Valid,bool Images,int? Context=null,long VisionSize=0,long ConfigSize=0,string? ModelName=null);
     private static readonly StringComparer C=StringComparer.OrdinalIgnoreCase;
     private static readonly HashSet<string> Excluded=new(C){"image","images","ComfyUI","checkpoints","loras","controlnet","vae","unet","diffusion_models",".git",".cache",".venv","$RECYCLE.BIN","System Volume Information"};
     private static readonly Regex Shards=new(@"(?i)^(?<base>.+)-(?<index>\d{5})-of-(?<count>\d{5})(?<ext>\.gguf|\.basalt)$");
@@ -90,13 +90,15 @@ internal static class ModelIndex
                     else if(part.StartsWith("tokenizer/"u8)||part.StartsWith("meta"u8)||part.StartsWith("dense.index"u8)||part.StartsWith("experts.layout"u8))configSize+=length;
                 }
         }
-        int? context=valid&&b.StartsWith("GGUF"u8)?GgufContext(stream):null;
-        return new(stream.Length,timestamp,valid,images,context,visionSize,configSize);
+        string? modelName=null;
+        int? context=valid&&b.StartsWith("GGUF"u8)?GgufContext(stream,out modelName):null;
+        return new(stream.Length,timestamp,valid,images,context,visionSize,configSize,modelName);
     }
 
     // Bound inspection by both bytes and entry count. A tokenizer can occupy hundreds of MB.
-    private static int? GgufContext(Stream stream)
+    private static int? GgufContext(Stream stream,out string? modelName)
     {
+        modelName=null;
         if(stream.Length<24)return null;
         stream.Position=4;
         using var reader=new BinaryReader(stream,Encoding.UTF8,true);
@@ -126,7 +128,16 @@ internal static class ModelIndex
                 }
                 int width=Width(type);
                 if(width>0){if(!Skip((ulong)width))return null;}
-                else if(type==8){if(!Skip(reader.ReadUInt64()))return null;}
+                else if(type==8)
+                {
+                    ulong size=reader.ReadUInt64();
+                    if(key is "general.name" or "general.basename" && size is >0 and <=256)
+                    {
+                        var text=Encoding.UTF8.GetString(reader.ReadBytes((int)size)).Trim();
+                        if(!text.Any(char.IsControl) && (modelName==null||GufoModels.Supports(text)))modelName=text;
+                    }
+                    else if(!Skip(size))return null;
+                }
                 else if(type==9)
                 {
                     uint element=reader.ReadUInt32();
@@ -260,7 +271,7 @@ internal static class ModelIndex
                     if(f.Attributes.HasFlag(FileAttributes.ReparsePoint))continue;
                     using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
                     string key=Identity(stream);
-                    string visit="header3:"+key+f.Extension.ToLowerInvariant();
+                    string visit="header4:"+key+f.Extension.ToLowerInvariant();
                     if(!next.TryGetValue(visit,out var h))
                     {
                         if(!cache.TryGetValue(visit,out h)||h.Modified!=f.LastWriteTimeUtc.Ticks||h.Size!=stream.Length)
@@ -268,7 +279,7 @@ internal static class ModelIndex
                         next[visit]=h;
                     }
                     if(!h.Valid){skipped++;continue;}
-                    entries.Add(new(path,key,h.Size,h.Images,h.Context,h.VisionSize,h.ConfigSize));
+                    entries.Add(new(path,key,h.Size,h.Images,h.Context,h.VisionSize,h.ConfigSize,h.ModelName));
                 }
                 else
                 {
@@ -313,6 +324,8 @@ internal static class ModelIndex
                 var tokenizer=kind=="Strata"?Tokenizer(main.Directory):null;
                 string variant=Variant(main,kind);
                 string family=Family(main.Name+" "+Path.GetFileName(main.Directory)+" "+Path.GetFileName(Path.GetDirectoryName(main.Directory)));
+                if(main.ModelName is {Length:>0} name && family=="")
+                    family=Family(name) is {Length:>0} parsed?parsed:name;
                 if(family=="")family=Path.GetFileNameWithoutExtension(main.Name);
                 var packed=names.Select(n=>files[n]).Concat(new[]{ple,vision,mtp}.OfType<Entry>()).ToArray();
                 string label=family==variant?family:family+"   /   "+variant;
@@ -324,9 +337,11 @@ internal static class ModelIndex
                     .ThenBy(x=>dirs[x.Files[0].Directory].MainCount)
                     .ThenBy(x=>x.Model.Path.Length).ThenBy(x=>x.Model.Path,C).First());
         }
-        var distinct=entries.DistinctBy(e=>e.Key,C).ToArray();
+        // Unmatched projectors and incomplete shards do not belong to any installed pack.
+        var distinct=packs.SelectMany(p=>p.Files).DistinctBy(e=>e.Key,C).ToArray();
+        var used=distinct.Select(e=>e.Key).ToHashSet(C);
         return new(packs.OrderBy(x=>x.Model.Family,C).ThenBy(x=>x.Model.Kind=="Basalt"?0:x.Model.Kind=="Strata"?1:2)
             .ThenBy(x=>x.Model.Kind=="llama.cpp"?-x.Model.Bytes:0).ThenBy(x=>x.Model.Variant,C).ToArray(),
-            entries.Count,distinct.Length,distinct.Sum(e=>e.Size),skipped);
+            entries.Count(e=>used.Contains(e.Key)),distinct.Length,distinct.Sum(e=>e.Size),skipped);
     }
 }

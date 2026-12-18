@@ -19,7 +19,8 @@ static class LayoutCheck
         app.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("pack://application:,,,/Workloads.Tests;component/Theme.xaml")});
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var model=new ModelPack("Qwen4","example.basalt","Basalt");
-        var core=new WorkloadController(AppContext.BaseDirectory){VoiceInput=_=>System.Threading.Tasks.Task.FromResult<string?>(null)};
+        var data=Path.Combine(Path.GetTempPath(),"test-"+Guid.NewGuid().ToString("N"));
+        var core=new WorkloadController(data){VoiceInput=_=>System.Threading.Tasks.Task.FromResult<string?>(null)};
         core.Update(new RunPlan(model,new("Basalt","0.8.0","")),new Snapshot("就绪",true));
         foreach(var (view,name) in new[]{(core.Chat,"chat"),(core.Bench,"bench")})
         {

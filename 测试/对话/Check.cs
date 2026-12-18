@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Generic;
 using ModelDock;
 
 static class Check
@@ -22,28 +23,84 @@ static class Check
         Run().GetAwaiter().GetResult();
         LayoutCheck.Run();
     }
+    internal static BenchRecord[] TestReports()
+    {
+        const string header="run,case,client,prompt,cache,output,read_ms,gen_ms,read_tps,gen_tps,wall_s,batch_s,batch_tps,prompt_sha256";
+        var lines=new List<string>{header};
+        foreach(string group in new[]{"A","B"})
+        {
+            int ms=group=="A"?2000:1000;
+            for(int i=0;i<6;i++)
+            {
+                void Row(string name,int lane,int generated,string wall) =>
+                    lines.Add($"{group}{i},{name},{lane},2064,16,{generated},125,{ms},0,0,{wall},{wall},0,{new string('b',64)}");
+                Row("short",1,512,"2.55");
+                Row("long",1,256,"3.5");
+                for(int lane=1;lane<=4;lane++)Row("four",lane,512,group=="A"?"4":"2");
+                if(i==0)Row("deep",1,256,"4.1");
+            }
+        }
+        var csv=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".csv");
+        try
+        {
+            File.WriteAllLines(csv,lines,Encoding.UTF8);
+            var hist=BenchRecord.Import(csv);
+            File.WriteAllLines(csv,new[]{header,lines[1].Replace(",125,",",NaN,"),lines[^1]});
+            try { BenchRecord.Import(csv);throw new Exception("bad CSV accepted"); }
+            catch(InvalidDataException) { Assert(true,"invalid CSV measurements rejected"); }
+            return hist;
+        }
+        finally {File.Delete(csv);}
+    }
+
+    static void CheckReports()
+    {
+        var hist=TestReports();
+        Assert(hist.Length==2 && hist.Sum(x=>x.Samples.Length)==74 && hist.All(x=>x.Unlinked && x.Plan.Engine.Path==""),
+            "74 synthetic responses from CSV with no model or engine linked");
+        foreach (var (key,left,right) in new[]{("short",256,512),("long",128,256),("four",512,1024)})
+        {
+            double score(int i) => hist[i].Calculate(key)!.Rate!.Value;
+            Assert(score(0)==left && score(1)==right,$"{key}: {score(0)} / {score(1)}");
+        }
+        var original=DefaultFolders.Root;
+        var folder=Directory.CreateTempSubdirectory("bench-").FullName;
+        try
+        {
+            var temp=Path.Combine(folder,"export.json");
+            File.WriteAllText(temp,BenchRecord.Json(hist));
+            var roundtrip=BenchRecord.Import(temp);
+            Assert(roundtrip.Sum(x=>x.Samples.Length)==74 && roundtrip.All(x=>x.Unlinked),"CSV to JSON roundtrip");
+            var legacy=File.ReadAllText(temp).Replace("Basalt-CSV","Basalt-20250131");
+            File.WriteAllText(temp,legacy);
+            Assert(BenchRecord.Import(temp).Length==2,"older dated JSON format accepted");
+            File.WriteAllText(temp,"[{}]");
+            try { BenchRecord.Import(temp);throw new Exception("bad JSON accepted"); }
+            catch(InvalidDataException) { Assert(true,"invalid record rejected"); }
+
+            DefaultFolders.Root=Path.Combine(folder,"原目录");
+            const string name="Example.gguf";
+            var model=Path.Combine(DefaultFolders.Models,name);
+            var record=hist[0] with
+            {
+                Method="ModelDock-v1", Plan=new RunPlan(new("Demo",model,"llama.cpp"),new("llama.cpp","test",""))
+            };
+            var path=record.Save(folder);
+            Assert(BenchRecord.Import(path).Single().Plan.Model.Path==DefaultFolders.ToStored(model) &&
+                !Path.IsPathFullyQualified(DefaultFolders.ToStored(model)),"portable history stores a relative model path");
+            File.WriteAllText(temp,BenchRecord.Json([record]));
+            DefaultFolders.Root=Path.Combine(folder,"移动后");
+            Assert(BenchRecord.ReadHistory(path).Single().Plan.Model.Path==Path.Combine(DefaultFolders.Models,name) &&
+                BenchRecord.Import(temp).Single().Plan.Model.Path==model,"history follows the application, explicit export keeps its source");
+            Assert(BenchRecord.ReadHistory(temp).Single().Plan.Model.Path==model,"absolute external model paths are preserved");
+            File.Delete(path);
+            File.Delete(temp);
+        }
+        finally {DefaultFolders.Root=original; Directory.Delete(folder);}
+    }
     static async Task Run()
     {
-        if (File.Exists(BenchRecord.Source))
-        {
-            var hist=BenchRecord.Import(BenchRecord.Source);
-            Assert(hist.Length==2 && hist.Sum(x=>x.Samples.Length)==74,"74 legacy responses");
-            foreach (var (key,left,right) in new[]{("short",211.73,214.12),("long",176.69,186.58),("four",360.63,356.06)})
-            {
-                double score(int i) => Math.Round(hist[i].Calculate(key)!.Rate!.Value,2);
-                Assert(score(0)==left && score(1)==right,$"{key}: {score(0)} / {score(1)}");
-            }
-            var temp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".json");
-            try
-            {
-                File.WriteAllText(temp,BenchRecord.Json(hist));
-                Assert(BenchRecord.Import(temp).Sum(x=>x.Samples.Length)==74,"JSON roundtrip");
-                File.WriteAllText(temp,"[{}]");
-                try { BenchRecord.Import(temp);throw new Exception("bad JSON accepted"); }
-                catch(InvalidDataException) { Assert(true,"invalid record rejected"); }
-            }
-            finally {File.Delete(temp);}
-        }
+        CheckReports();
         using var server = new TcpListener(IPAddress.Loopback,0);
         server.Start();
         int port=((IPEndPoint)server.LocalEndpoint).Port;

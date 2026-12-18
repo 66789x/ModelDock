@@ -15,8 +15,9 @@ namespace ModelDock;
 public sealed partial class LibraryController
 {
     private sealed record Query(string Text,int Sort,int Engine,int Label,bool Supported,bool Vision,bool Public,bool Local);
-    private sealed class Preferences
+    private sealed record Preferences
     {
+        public bool PortablePaths {get;set;}
         public List<string> Packs {get;set;}=new();
         public List<string> Repos {get;set;}=new();
         public List<Query> Queries {get;set;}=new();
@@ -130,8 +131,9 @@ public sealed partial class LibraryController
         _ when !e.Message.Contains("http",StringComparison.OrdinalIgnoreCase)=>e.Message,
         _=>"网络传输失败，请稍后重试。"
     };
-    private bool LocalMatch(Repository repo)=>queue.Any(d=>d.Completed&&string.Equals(d.Spec.Id,repo.Id,StringComparison.OrdinalIgnoreCase)&&Directory.Exists(d.Spec.Destination))||
-        catalog.Packs.Any(p=>Contains(p.Model.Path,repo.Id.Replace('/','\\')))||
+    // Completed downloads are history. Only packs in the latest scan count as installed.
+    private bool LocalMatch(Repository repo)=>
+        catalog.Packs.Any(p=>p.Aliases.Any(path=>Contains(path,"\\"+repo.Id.Replace('/','\\')+"\\")))||
         prefs.Sources.Any(e=>String.Equals(e.Value,repo.Id,StringComparison.OrdinalIgnoreCase)&&
             catalog.Packs.Any(p=>p.Aliases.Any(a=>a.StartsWith(e.Key+"\\",StringComparison.OrdinalIgnoreCase))));
     private bool HasLabel(string text)=>tag.SelectedIndex switch
@@ -376,7 +378,15 @@ public sealed partial class LibraryController
     }
     private string DownloadRoot()=>!string.IsNullOrWhiteSpace(prefs.DownloadRoot)?prefs.DownloadRoot:
         DefaultFolders.Models;
-    private void SavePrefs(){if(!Save("筛选",prefs))Tell("无法保存筛选，请检查数据目录的写入权限。");}
+    private void SavePrefs()
+    {
+        var saved=prefs with{
+            PortablePaths=true,DownloadRoot=DefaultFolders.ToStored(prefs.DownloadRoot),
+            Packs=prefs.Packs.Select(DefaultFolders.ToStored).ToList(),
+            Sources=prefs.Sources.ToDictionary(pair=>DefaultFolders.ToStored(pair.Key),pair=>pair.Value)
+        };
+        if(!Save("筛选",saved))Tell("无法保存筛选，请检查数据目录的写入权限。");
+    }
     private void SaveQuery()
     {
         Query q=new(query.Text.Trim(),sort.SelectedIndex,kind.SelectedIndex,tag.SelectedIndex,supported.IsChecked==true,vision.IsChecked==true,free.IsChecked==true,hide.IsChecked==true);
@@ -427,8 +437,8 @@ public sealed partial class LibraryController
             {
                 var p=catalog.Packs.FirstOrDefault(p=>p.Aliases.Contains(path,StringComparer.OrdinalIgnoreCase));
                 string info=p==null?"未在库中找到此文件，请检查扫描位置。":p.Model.Kind+"    /    "+Size(p.Model.Bytes)+"    /    "+Mode(p.Model);
-                Item(p?.Model.Name??Path.GetFileName(path),info,"本地模型","\uE8A5",p==null?"管理目录":"应用并配置",()=>{
-                    if(p==null)ManageRoots();
+                Item(p?.Model.Name??Path.GetFileName(path),info,"本地模型","\uE8A5",p==null?"查看扫描位置":"应用并配置",()=>{
+                    if(p==null)ShowTab(0);
                     else SelectPack?.Invoke(p.Model);
                 },()=>{prefs.Packs.Remove(path);packRows.Items.Refresh();if(packRows.SelectedItem!=null)PackDetail(packRows.SelectedItem);},p!=null);
             }

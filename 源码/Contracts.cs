@@ -7,9 +7,44 @@ using System.Windows;
 namespace ModelDock;
 internal static class DefaultFolders
 {
-    private static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ModelDock");
+    public static string Root { get; set; } = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
     public static string Models => Path.Combine(Root, "models");
     public static string Engines => Path.Combine(Root, "engines");
+
+    public static bool IsShared(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))return false;
+        if (path.StartsWith(@"\\") || path.StartsWith("//"))return true;
+        try{return Path.GetPathRoot(path) is {Length:>0} drive && new DriveInfo(drive).DriveType==DriveType.Network;}
+        catch(Exception e) when(e is IOException or ArgumentException or UnauthorizedAccessException){return false;}
+    }
+
+    public static bool MissingOldDefault(string path,string folder)
+    {
+        if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path)) return false;
+        var full=Path.TrimEndingDirectorySeparator(path);
+        var drive=Path.GetPathRoot(full)!;
+        var legacy=Path.Combine(drive,"AI",folder=="models"?"models":"大模型推理引擎");
+        return (full.Equals(legacy,StringComparison.OrdinalIgnoreCase) ||
+                full.EndsWith(Path.Combine(@"\AppData\Local\ModelDock",folder),StringComparison.OrdinalIgnoreCase))
+               && (IsShared(full) || !Directory.Exists(full));
+    }
+
+    // Only paths inside this copy travel with it. Never resolve relative to the launcher's CWD.
+    public static string ToStored(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return path;
+        var relative=Path.GetRelativePath(Root,path);
+        if (Path.IsPathRooted(relative) || relative==".." || relative.StartsWith(@"..\")) return path;
+        return relative=="." ? @".\" : @".\"+relative;
+    }
+    public static string ToLocal(string path)
+    {
+        if (string.IsNullOrEmpty(path) || !path.StartsWith(@".\",StringComparison.Ordinal)) return path;
+        var full=Path.GetFullPath(path,Root);
+        if (!ToStored(full).StartsWith(@".\",StringComparison.Ordinal)) throw new InvalidDataException("便携路径超出程序目录。");
+        return Path.TrimEndingDirectorySeparator(full);
+    }
 }
 
 public sealed record ModelPack(string Name,string Path,string Kind,string Family="",string Variant="",string? Vision=null,string? Ple=null,string? Mtp=null,string? Tokenizer=null,long Bytes=0) {
@@ -26,9 +61,11 @@ public static class GufoModels {
   (Supports(model.Name)||Supports(model.Family)||Supports(model.Path));
 }
 public sealed record EngineInfo(string Kind,string Version,string Path,string Backend="",string? Note=null) {
- public override string ToString()=>Kind+"   "+Version+(Backend==""?"":" · "+Backend);
+ [System.Text.Json.Serialization.JsonIgnore] public string? Issue{get;init;}
+ [System.Text.Json.Serialization.JsonIgnore] public bool Shared{get;init;}
+ public override string ToString()=>(Kind=="Gufo"?"GUFO":Kind)+"   "+Version+(Backend==""?"":" · "+Backend);
 }
-public sealed record RunPlan(ModelPack Model,EngineInfo Engine, int Port=8080,string Alias="qwen4",int ContextK=256,int Parallel=4,string Vision="dynamic",string KV="int8", string Draft="auto",int Gpu=0,bool Fit=true,string Effort="default",int MaxTokens=4096,double Temperature=0.7,bool FollowCC=false) {
+public sealed record RunPlan(ModelPack Model,EngineInfo Engine, int Port=8080,string Alias="qwen4",int ContextK=128,int Parallel=4,string Vision="dynamic",string KV="int8", string Draft="auto",int Gpu=0,bool Fit=true,string Effort="default",int MaxTokens=4096,double Temperature=0.7,bool FollowCC=false) {
  public string Url=>"http://127.0.0.1:"+Port;
 }
 public sealed record Slot(int Id,string Stage,int Prompt,int Generated,int Limit,double? Rate=null,double? First=null,string? RequestId=null);

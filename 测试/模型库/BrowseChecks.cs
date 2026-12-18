@@ -134,6 +134,9 @@ partial class Checks
         Require(repos.Items.Count==3&&Get<int>("failedPage")==0,"retain rows after failed refresh");
         http.Offline=false;Click(Get<Button>("refreshPage"));Idle();
         Require(repos.Items.Count==3&&Get<int>("failedPage")==-1,"retry refresh");
+        int prior=http.Searches,priorFiles=http.Manifests;
+        Click(Find("刷新列表"));Idle();
+        Require(http.Searches==prior+1&&http.Manifests==priorFiles+1,"online header refresh reloads remote list and file metadata");
         Get<TextBox>("query").Text="secret-query";
         http.Block=true;Click(Get<Button>("searchButton"));
         Require(Read("lookup")!=null,"cancel action becomes available");
@@ -159,8 +162,14 @@ partial class Checks
         Click(Find("全部继续"));Wait(()=>library.ActiveDownloads==0);
         Require(http.Downloads==3&&Directory.EnumerateFiles(folder,"*.gguf",SearchOption.AllDirectories).Any(),"download buttons, pause, resume and verify");
         holder.Child=library.View;
-        Toggle("hide");Require(repos.Items.Count==2,"hide completed repository");Toggle("hide");
-        var scan=library.ScanAsync([folder],default);Wait(()=>scan.IsCompleted);scan.GetAwaiter().GetResult();
+        void Scan(string[] roots)
+        {
+            library.SetRoots(roots);
+            var scan=library.ScanAsync(roots,default);Wait(()=>scan.IsCompleted);scan.GetAwaiter().GetResult();
+        }
+        Scan([folder]);Toggle("hide");Require(repos.Items.Count==2,"hide completed repository");
+        Scan([]);Require(repos.Items.Count==3,"download history alone does not mark removed models as installed");
+        Scan([folder]);Toggle("hide");
         ModelPack? selection=null;library.SelectPack+=p=>selection=p;
         foreach(string kind in new[]{"Basalt","Strata","llama.cpp","Gufo"})
         {
