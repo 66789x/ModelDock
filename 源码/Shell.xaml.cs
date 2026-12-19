@@ -25,6 +25,13 @@ public partial class Shell:Window {
  string? unloadNote;
  readonly Hardware hardware=new();
  Hardware.Info? info;
+ Dictionary<string,GufoTuning> gufoFiles=new(StringComparer.OrdinalIgnoreCase);
+ GufoTuning? Tuning(RunPlan plan)=>plan.Engine.Kind=="Gufo"?gufoFiles.GetValueOrDefault(plan.Model.Path):null;
+ string DecodeLabel(RunPlan plan){
+  if(plan.Draft!="auto")return StartupAdvisor.DecodeName(plan.Draft);
+  var tune=Tuning(plan);
+  return tune?.Supported(plan.Engine)==true?"自动 · "+StartupAdvisor.DecodeName(tune.Recommended):"自动推测";
+ }
  readonly LibraryController library;
  readonly IWorkloads workloads;
  readonly CancellationTokenSource lifetime=new();
@@ -50,10 +57,12 @@ public partial class Shell:Window {
  }
  Snapshot snap=new("未启动");
  readonly Dictionary<(string alias,int port),int?> ccValues=[];
+ readonly Dictionary<(string alias,int port),string> ccNotes=[];
+ int ccRevision;
  int? ccK=>draft==null?null:ccValues.GetValueOrDefault((draft.Alias,draft.Port));
  string? error;
- int[] kChoices=[4,8,16,32,64,128,256,512,1024];
- readonly string[] efforts=["none","default","low","medium","high"];
+ int[] kChoices=[128,256,512,1024,64,32,16,8,4];
+ string[] efforts=["default"];
  int[] parallel=[1,2,4,8];
  string[] visions=["off","dynamic","gpu"];
  CancellationTokenSource? poll;
@@ -62,7 +71,16 @@ public partial class Shell:Window {
  public Shell(string[]? check){
   test=check;
   usage=new UsageLedger(Store.Data,Log);
+  speeds=new SpeedHistory(Store.Data,Log);
   InitializeComponent();
+  SetupSpeedChart();
+  // Startup and health checks may take longer than one polling interval.
+  var loadTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
+  loadTimer.Tick+=(_,_)=>UpdateLoadTime();
+  LoadPanel.IsVisibleChanged+=(_,_)=>{
+   loadTimer.IsEnabled=LoadPanel.IsVisible;
+   if(LoadPanel.IsVisible)UpdateLoadTime();
+  };
   TitleVersion.Text=AppVersion;
   Title="ModelDock 模型管理器 "+AppVersion;
   SourceInitialized+=(_,_)=>RoundWindow(this);
@@ -81,10 +99,13 @@ public partial class Shell:Window {
   Closed+=(_,_)=>EndSession();
   library=new LibraryController(Store.Data);
   workloads=new WorkloadController(Store.Data){VoiceInput=ShowVoice,DeviceLabel=()=>info==null?"本机":GpuLabel(info.Gpu)+$"   /   驱动 {info.Driver}"};
+  if(test==null)((WorkloadController)workloads).CapabilitiesChanged+=()=>{if(draft!=null)BindCapabilities(draft);};
   ((WorkloadController)workloads).Completed+=(plan,stats)=>{
    if(plan.Engine.Path==active?.Engine.Path&&plan.Model.Path==active.Model.Path&&plan.Port==active.Port){
     idleWindow.Reset();
-    usage.Reply(plan,stats,DateTimeOffset.Now);RefreshUsage();
+    var at=DateTimeOffset.Now;
+    RecordShortReply(stats,at);
+    usage.Reply(plan,stats,at);RefreshUsage();
    }
   };
   library.SetRoots(settings.Roots);
@@ -125,7 +146,17 @@ public partial class Shell:Window {
   EnterChat.Click+=(_,_)=>Navigate(3);History.Click+=(_,_)=>Navigate(8);
   FloatToggle.Click+=(_,_)=>ToggleFloat();
   Advanced.Click+=(_,_)=>AdvancedOptions();SaveAs.Click+=(_,_)=>SaveDraft();
-  Star.Click+=(_,_)=>StarCurrent();RenamePreset.Click+=(_,_)=>{if(settings.Selected is string key)RenameProfile(key);else SaveDraft();};
+  Star.Click+=(_,_)=>StarCurrent();
+  RenamePreset.Click+=(_,_)=>BeginProfileEdit();
+  DeletePreset.Click+=(_,_)=>{if(ProfileTarget is string key)RemoveProfile(key,true);};
+  UpdatePreset.Click+=(_,_)=>SaveProfileChanges();
+  SaveProfileEdit.Click+=(_,_)=>SaveProfileChanges();
+  CancelProfileEdit.Click+=(_,_)=>CancelProfileChanges();
+  UndoDelete.Click+=(_,_)=>RestoreDeletedProfile();
+  ProfileNameBox.PreviewKeyDown+=(_,e)=>{
+   if(e.Key==Key.Enter){e.Handled=true;SaveProfileChanges();}
+   else if(e.Key==Key.Escape){e.Handled=true;CancelProfileChanges();}
+  };
   CopyId.Click+=(_,_)=>Copy((active??draft)?.Alias);CopyUrl.Click+=(_,_)=>Copy((active??draft)?.Url+"/v1");
   OpenLog.Click+=(_,_)=>ShowLog();
   PreviewKeyDown+=(_,e)=>{
@@ -138,23 +169,32 @@ public partial class Shell:Window {
   IdleCheck.Click+=(_,_)=>SetIdleUnload(IdleCheck.IsChecked==true,settings.IdleUnloadMinutes);
   IdleSettings.Click+=(_,_)=>{settingTab=0;Navigate(7);};
   UpdateIdleCheck();
-  Concurrency.Set("1","2","4","8");Thinking.Set("关","默认","低","中","高");
+  Concurrency.Set("1","2","4","8");Thinking.Set("默认");
   if(settings.Last==null)ClearSelection();
   Concurrency.Changed+=n=>Edit(p=>p with{Parallel=parallel[n]});
   Thinking.Changed+=n=>Edit(p=>p with{Effort=efforts[n]});
   Vision.Changed+=n=>Edit(p=>p with{Vision=visions[n]});
-  Context.SelectionChanged+=(_,_)=>{int n=Context.SelectedIndex;if(!changing&&n>=0) Edit(p=>p with{FollowCC=n==0,ContextK=n==0?ccK??p.ContextK:kChoices[n-1]});};
-  Models.SelectionChanged+=(_,_)=>{if(!changing&&Models.SelectedItem is ModelPack m)ChooseModel(m);};
+  Context.SelectionChanged+=(_,_)=>{
+   int n=Context.SelectedIndex;
+   if(changing||n<0||draft==null)return;
+   if(n==0){
+    var key=(draft.Alias,draft.Port);
+    ccValues.Remove(key);ccNotes.Remove(key);
+    SetPlan(draft with{FollowCC=true},ProfileTarget,editing:true);
+   }else Edit(p=>TokenBudget.Fixed(p,kChoices[n-1]));
+  };
+  OutputBudget.Click+=(_,_)=>AdvancedOptions();
+  Models.SelectionChanged+=(_,_)=>{if(!changing&&Models.SelectedItem is ModelPack m)ChooseModel(m,editing:editSnapshot!=null);};
   Engines.SelectionChanged+=(_,_)=>{
    if(changing||Engines.SelectedItem is not ComboBoxItem {Tag:EngineInfo e, IsEnabled:true})return;
-   if(Models.SelectedItem is ModelPack m)ChooseModel(m,e);
+   if(Models.SelectedItem is ModelPack m)ChooseModel(m,e,editing:editSnapshot!=null);
    else{
     changing=true;Engines.SelectedIndex=-1;changing=false;
     PickEngine(e);
    }
   };
   Profiles.SelectionChanged+=(_,_)=>{if(!changing&&Profiles.SelectedIndex>=0)ChooseProfile(Profiles.SelectedIndex);};
-  toastTimer.Tick+=(_,_)=>{Toast.Visibility=Visibility.Collapsed;toastTimer.Stop();};
+  toastTimer.Tick+=(_,_)=>DismissNotice();
   saveTimer.Tick+=(_,_)=>{saveTimer.Stop();PersistNow();};
   logTimer.Tick+=(_,_)=>UpdateLog();
   Loaded+=async(_,_)=>{
@@ -168,9 +208,10 @@ public partial class Shell:Window {
     if(save)PersistNow();
    }
    History.IsEnabled=false;
-   await Task.Run(()=>usage.Read(DateTime.Now));
+   await Task.Run(()=>{usage.Read(DateTime.Now);speeds.Read(DateTimeOffset.Now);});
    if(closing||closed)return;
    historyReady=History.IsEnabled=true;
+   RefreshChart(true);
 #if INTEGRATION_TESTS
    if(test?.Contains("--portable")==true)await DeviceLoop(once:true);
    else
@@ -225,13 +266,23 @@ public partial class Shell:Window {
   if(string.IsNullOrWhiteSpace(s))return;
   try{Clipboard.SetText(s);Notice(s.Length>90?"已复制到剪贴板":"已复制  "+s);}catch{Notice("剪贴板正忙，稍后再试");}
  }
- void Notice(string text){ToastText.Text=text;Toast.Visibility=Visibility.Visible;toastTimer.Stop();toastTimer.Start();}
+ void DismissNotice(){
+  toastTimer.Stop();Toast.Visibility=Visibility.Collapsed;
+  deletedProfile=null;UndoDelete.Visibility=Visibility.Collapsed;Toast.IsHitTestVisible=false;
+ }
+ void Notice(string text){
+  DismissNotice();ToastText.Text=text;Toast.Visibility=Visibility.Visible;
+  if(text.Length>38){Toast.IsHitTestVisible=true;ToastText.ToolTip=text;}
+  else ToastText.ToolTip=null;
+  toastTimer.Interval=TimeSpan.FromSeconds(3.5);toastTimer.Start();
+ }
  bool Confirm(string s)=>MessageBox.Show(this,s,"ModelDock",MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel)==MessageBoxResult.OK;
  void Persist(){saveTimer.Stop();saveTimer.Start();}
  void PersistNow(){try{Store.Save(settings);}catch(Exception e){Log(e.Message);Notice("设置未能保存，请检查目录权限");}}
  public void EndSession(){
   if(lifetime.IsCancellationRequested)return;
   StopWatching();logTimer.Stop();saveTimer.Stop();lifetime.Cancel();poll?.Cancel();workloads.Cancel();ReleaseTray();(library as IDisposable)?.Dispose();
+  chartTimer.Stop();if(historyReady)speeds.Close();
   usage.Close();floating?.Close();host.Dispose();hardware.Dispose();
  }
  async void Exit(){
@@ -298,13 +349,13 @@ public partial class Shell:Window {
    var roots=settings.Roots;
    if(settings.WatchModels&&test==null&&(watchers.Count!=roots.Length||watchers.Any(w=>!w.EnableRaisingEvents)))WatchPaths();
    var lookup=DetectEngines();
-   var follow=settings.Last is {FollowCC:true} last?last:null;
-   var cc=follow==null?null:Task.Run(()=>host.ReadContextK(follow.Alias,follow.Port));
    var list=await library.ScanAsync(roots,ct);
    var foundEngines=await lookup;
-   if(cc!=null)ccValues[(follow!.Alias,follow.Port)]=await cc;
+   var recommendations=foundEngines.Any(e=>e.Kind=="Gufo"&&e.Issue==null)
+    ?await Task.Run(()=>GufoTuning.Scan(list,ct),ct):null;
    ct.ThrowIfCancellationRequested();
    if(closing||rescan||roots!=settings.Roots)return;
+   gufoFiles=recommendations??new(StringComparer.OrdinalIgnoreCase);
    UpdateDiscoveredEngines(foundEngines);
    models=list;
    var saved=draft??settings.Last;
@@ -313,14 +364,14 @@ public partial class Shell:Window {
    changing=true;Models.ItemsSource=models;changing=false;
    // Discovering a package is not consent to apply it. Restore only a real, matching
    // selection, or a model the user explicitly selected before installing its engine.
-   if(pick!=null&&draft!=null&&draft.Model==pick&&engines.Contains(draft.Engine)&&
-       (!draft.FollowCC||ccK==null||ccK==draft.ContextK)){
+   if(pick!=null&&draft!=null&&draft.Model==pick&&engines.Contains(draft.Engine)){
     changing=true;Models.SelectedItem=pick;
     BindEngines(pick,draft.Engine);changing=false;
     Render();
+    if(draft.FollowCC)await RefreshCc(draft);
    }else if(pick!=null&&(saved==null||engines.Any(e=>e.Path.Equals(saved.Engine.Path,StringComparison.OrdinalIgnoreCase)
         && EngineHost.Compatible(pick,e)))){
-    ChooseModel(pick,null,saved,settings.Selected);
+    ChooseModel(pick,null,saved,ProfileTarget??settings.Selected,editing:modifiedProfile!=null||editSnapshot!=null);
    }else ClearSelection();
    Log($"识别到 {list.Count} 套模型包、{engines.Count} 个引擎版本。");
    if(current is 2 or 5)Navigate(current);
@@ -337,11 +388,12 @@ public partial class Shell:Window {
  void ClearSelection(ModelPack? selected=null){
   changing=true;
   bool stale=settings.Last!=null||settings.Selected!=null;
-  draft=null;settings.Last=null;settings.Selected=null;
+  draft=null;settings.Last=null;settings.Selected=null;modifiedProfile=null;editSnapshot=null;
   if(waitForIdle){pending=null;waitForIdle=false;Notice("切换所需的文件已移出索引，已取消切换");}
   Models.SelectedItem=selected;Models.ToolTip=selected?.Path;
   BindEngines(selected,null);BindProfiles(null,null);
   Context.ItemsSource=null;Context.ToolTip=null;Vision.ToolTip=null;
+  ccRevision++;
   System.Windows.Automation.AutomationProperties.SetHelpText(Context,"");
   Vision.IsEnabled=false;Vision.Index=Concurrency.Index=Thinking.Index=-1;
   changing=false;
@@ -361,11 +413,15 @@ public partial class Shell:Window {
   return options.FirstOrDefault(x=>x.Kind==old.Kind&&x.Path.Equals(old.Path,StringComparison.OrdinalIgnoreCase))
     ??options.FirstOrDefault(x=>x.Kind==old.Kind&&x.Version==old.Version&&x.Backend==old.Backend);
  }
- void ChooseModel(ModelPack m,EngineInfo? preferred=null,RunPlan? saved=null,string? title=null){
+ void ChooseModel(ModelPack m,EngineInfo? preferred=null,RunPlan? saved=null,string? title=null,bool editing=false){
   var matches=engines.Where(e=>EngineHost.Compatible(m,e)).ToArray();
   var last=saved??settings.Recent.FirstOrDefault(p=>p.Model.Path==m.Path&&(preferred==null||p.Engine.Path==preferred.Path));
   var pick=preferred??ResolveEngine(last?.Engine,matches)??
    (info?.Shared==true&&EngineHost.GufoHardwareIssue()==null?matches.FirstOrDefault(e=>e.Kind=="Gufo"):null)??matches.FirstOrDefault(e=>e.Kind==m.Kind)??matches.FirstOrDefault();
+  if(editing&&pick==null&&draft!=null){
+   changing=true;Models.SelectedItem=draft.Model;changing=false;
+   Notice("该模型尚无匹配引擎，已保留正在修改的方案");return;
+  }
   changing=true;
   Models.SelectedItem=m;BindEngines(m,pick);
   Models.ToolTip=m.Path;
@@ -375,43 +431,55 @@ public partial class Shell:Window {
   string id=q?"qwen4":System.Text.RegularExpressions.Regex.Replace(m.Family,"[^a-zA-Z0-9._-]+","-").Trim('-');
   if(id.Length==0)id="local";
   var context=draft?.Model.Path==m.Path?FixedProfile(draft)?.ContextK:null;
-  var fallback=new RunPlan(m,pick,Alias:id[..Math.Min(100,id.Length)],ContextK:context??initialContext,Parallel:1,Vision:ba?"dynamic":m.Vision!=null?"gpu":"off");
+  var fallback=new RunPlan(m,pick,Alias:id[..Math.Min(100,id.Length)],ContextK:TokenBudget.NativeDefault(m,context??initialContext),
+   Vision:ba?"dynamic":m.Vision!=null?pick.Backend=="CPU"?"cpu":"gpu":"off",Fit:pick.Kind is "Basalt" or "Strata",
+   Temperature:q&&pick.Kind is "Basalt" or "Strata"?1.0:0.7){OutputOverride=0};
+  if(StartupAdvisor.PreferNvfp4(fallback,info))fallback=fallback with{KV="nvfp4"};
   if(pick.Kind=="Gufo")fallback=fallback with{KV="auto",Gpu=0,Fit=false,Vision=m.Vision==null?"off":"dynamic"};
   var plan=last?.Engine.Kind==pick.Kind?last:(draft?.Model.Path==m.Path&&draft.Engine.Kind==pick.Kind?draft:fallback);
   if(saved!=null&&(saved.Engine.Version!=pick.Version||saved.Engine.Backend!=pick.Backend))Notice("原版本未找到，已选相容版本，请在启动前确认");
-  SetPlan(plan with{Model=m,Engine=pick},title);
+  SetPlan(plan with{Model=m,Engine=pick},editing?ProfileTarget:title,editing);
  }
- void SetPlan(RunPlan p,string? title){
+ void SetPlan(RunPlan p,string? title,bool editing=false,bool refreshCc=true){
   changing=true;
-  bool ba=p.Engine.Kind=="Basalt",gufo=p.Engine.Kind=="Gufo";
-  if(gufo)p=p with{KV="auto",Gpu=0,Fit=false};
-  visions=gufo?["off","dynamic","gpu"]:ba?["off","dynamic","gpu","cpu"]:["off","gpu","cpu"];
-  Vision.Set(gufo?["关闭","自动","GPU"]:ba?["关闭","动态","GPU","CPU"]:["关闭","GPU","CPU"]);
-  if(!visions.Contains(p.Vision))p=p with{Vision=p.Vision=="off"?"off":"gpu"};
-  if(!ba&&p.Model.Vision==null)p=p with{Vision="off"};
-  Vision.IsEnabled=ba||p.Model.Vision!=null;
-  Vision.ToolTip=Vision.IsEnabled?"选择图片处理方式，重载后生效":"缺少配套视觉文件";
-  Vision.Index=Array.IndexOf(visions,p.Vision);
+  if(p.Engine.Kind=="Gufo")p=p with{KV="auto",Gpu=0,Fit=false};
+  if(p.Engine.Kind=="llama.cpp")p=p with{Fit=false};
+  var formats=ModelCapabilities.CacheFormats(p);
+  if(!formats.Contains(p.KV))p=p with{KV=formats[0]};
+  p=p with{Vision=ModelCapabilities.NormalizeVision(p,p.Vision),Effort=ModelCapabilities.NormalizeEffort(p,p.Effort,ReportedCapabilities(p))};
+  BindCapabilities(p);
   int? match=ccValues.GetValueOrDefault((p.Alias,p.Port));
-  if(p.FollowCC&&match!=null)p=p with{ContextK=match.Value};
-  if(!kChoices.Contains(p.ContextK))kChoices=kChoices.Append(p.ContextK).Order().ToArray();
+  p=TokenBudget.Resolve(p,match);
   BindContext(p,match);
   parallel=p.Parallel is 1 or 2 or 4 or 8?[1,2,4,8]:[1,2,4,p.Parallel];
   Concurrency.Set(parallel.Select(i=>i.ToString()).ToArray());Concurrency.Index=Array.IndexOf(parallel,p.Parallel);
-  Thinking.Index=Array.IndexOf(efforts,p.Effort);
   BindProfiles(p,title);
   changing=false;
-  CommitDraft(p,title);
+  CommitDraft(p,title,editing);
+  if(p.FollowCC&&refreshCc)_=RefreshCc(p);
+ }
+ async Task RefreshCc(RunPlan plan){
+  if(test!=null||closing)return;
+  int revision=++ccRevision;
+  var key=(plan.Alias,plan.Port);
+  var result=await Task.Run(()=>CcSwitchContext.Read(key.Alias,key.Port));
+  if(revision!=ccRevision||closing||draft is not {FollowCC:true} current||(current.Alias,current.Port)!=key)return;
+  ccValues[key]=result.ContextK;ccNotes[key]=result.Note;Log(result.Note);
+  SetPlan(current,ProfileTarget,editing:true,refreshCc:false);
  }
  void BindContext(RunPlan plan,int? match){
-  string label=match is int k?$"跟随 CC Switch · {k}K":$"跟随 CC Switch · 暂用 {plan.ContextK}K";
+  int local=TokenBudget.Local(plan);
+  if(!kChoices.Contains(local))kChoices=kChoices.Append(local).ToArray();
+  string label=!plan.FollowCC?"跟随 CC Switch":match is int k?$"跟随 CC Switch · {k}K":$"跟随 CC Switch · 暂用 {local}K";
   Context.FontSize=plan.FollowCC&&match==null?12:13;
   Context.ItemsSource=new[]{label}.Concat(kChoices.Select(k=>k+"K")).ToArray();
   Context.SelectedIndex=plan.FollowCC?0:Array.IndexOf(kChoices,plan.ContextK)+1;
   string hint=plan.FollowCC
-   ? "启动模型时，按本机端口和模型 ID 读取 CC Switch 中的上下文长度。\n"+
-     (match==null?$"当前未找到唯一有效的配置，暂用本地 {plan.ContextK}K。":"找不到唯一有效的配置时，沿用本地长度。")
-   : $"当前固定为 {plan.ContextK}K。选择「跟随 CC Switch」后，启动模型时会读取对应的上下文长度。";
+   ? ccNotes.GetValueOrDefault((plan.Alias,plan.Port),"选择时和启动前读取 CC Switch 的 DeepSeek Harness 配置。")+
+     $"\n按本机端口 {plan.Port} 和模型 ID {plan.Alias} 匹配。无唯一有效值时回退本地 {local}K。\n先选固定长度再选跟随可更改备用值。外部客户端单独配置输出。"
+   : $"当前固定为 {plan.ContextK}K，不读取 CC Switch。外部客户端的窗口应与这里一致。\n选择「跟随 CC Switch」后按端口和模型 ID 读取 DeepSeek Harness，找不到时用 {local}K。";
+  if(plan.Model.NativeContext is int native&&native<plan.ContextK*1024)
+   hint+=$"\n所选长度超过模型标注的 {TokenBudget.Size(native)}，需要引擎支持扩展上下文。";
   Context.ToolTip=hint;
   System.Windows.Automation.AutomationProperties.SetHelpText(Context,hint);
  }
@@ -419,21 +487,27 @@ public partial class Shell:Window {
   if(draft==null||changing)return;
   var next=change(draft);
   if(next==draft)return;
-  changing=true;SelectProfile(next,null);
+  var target=ProfileTarget;
+  changing=true;SelectProfile(next,target);
   if(next.FollowCC!=draft.FollowCC||next.ContextK!=draft.ContextK)BindContext(next,ccK);
   changing=false;
-  CommitDraft(next,null);
+  CommitDraft(next,target,editing:true);
  }
- void CommitDraft(RunPlan p,string? title){
+ void CommitDraft(RunPlan p,string? title,bool editing){
   error=null;
   if(draft!=p)unloadNote=null;
   draft=p;
-  settings.Last=p;settings.Selected=title;
+  if(!editing)editSnapshot=null;
+  modifiedProfile=editing&&title!=null&&settings.Profiles.TryGetValue(title,out var saved)&&!SameProfile(p,saved)?title:null;
+  settings.Last=p;settings.Selected=modifiedProfile==null?title:null;
   settings.Recent.RemoveAll(x=>x.Model.Path==p.Model.Path&&x.Engine.Path==p.Engine.Path);
   settings.Recent.Insert(0,p);
   if(settings.Recent.Count>128)settings.Recent.RemoveAt(128);
-  if(active!=null && active.Model.Path==p.Model.Path&&active.Engine==p.Engine)
-   active=active with{Effort=p.Effort,Temperature=p.Temperature,MaxTokens=p.MaxTokens};
+  if(active!=null&&active.Model.Path==p.Model.Path&&active.Engine==p.Engine&&active.Engine.Kind!="Gufo"){
+   var next=active with{Effort=ModelCapabilities.ServerEffort(active)?active.Effort:p.Effort,Temperature=p.Temperature};
+   if(active.ContextK==p.ContextK)next=next with{MaxTokens=p.MaxTokens,OutputOverride=p.OutputOverride};
+   active=next;
+  }
   if(waitForIdle&&pending!=null&&pending!=p){pending=null;waitForIdle=false;Notice("参数已调整，原切换任务已取消");}
   Persist();Render();
  }
@@ -465,7 +539,13 @@ public partial class Shell:Window {
   else if(draft!=null)SetPlan(draft,settings.Selected==name&&!SameProfile(draft,p)?null:settings.Selected);
   Persist();Notice("方案已保存");
  }
- static bool Same(RunPlan? p,RunPlan? q)=>p!=null&&q!=null&&p with{Effort=q.Effort,MaxTokens=q.MaxTokens,Temperature=q.Temperature,FollowCC=q.FollowCC}==q;
+ static bool Same(RunPlan? p,RunPlan? q){
+  if(p==null||q==null)return false;
+  var launch=p with{FollowCC=q.FollowCC,LocalContextK=q.LocalContextK,OutputOverride=q.OutputOverride};
+  if(p.Engine.Kind!="Gufo")launch=launch with{MaxTokens=q.MaxTokens,Temperature=q.Temperature};
+  if(!ModelCapabilities.ServerEffort(p))launch=launch with{Effort=q.Effort};
+  return launch==q;
+ }
  void Log(string text){
   if(string.IsNullOrWhiteSpace(text))return;
   logs.Enqueue(DateTime.Now.ToString("HH:mm:ss  ")+(text.Length>2048?text[..2048]+"…":text));
@@ -500,7 +580,10 @@ public partial class Shell:Window {
  void PlanClick(){
   if(stopping||closing||checkingStop)return;
   if(waitForIdle){waitForIdle=false;pending=null;Render();return;}
-  if(active==null){if(error==null||!RestorePrior())Navigate(1);return;}
+  if(active==null){
+   if(error==null&&draft!=null){Navigate(5);return;}
+   if(error==null||!RestorePrior())Navigate(1);return;
+  }
   if(!everReady){ShowLog();return;}
   if(draft is not RunPlan next||Same(active,next))return;
   try{
@@ -516,16 +599,19 @@ public partial class Shell:Window {
   if(p.Engine.Kind=="Basalt"&&info?.Shared==true){Notice("当前设备使用共享显存，请选择兼容的 Strata 或 GGUF 模型包");return;}
   idleWindow.Reset();unloadNote=null;
   usage.Begin();loadingClock.Restart();everReady=false;
-  error=null;starting=true;Graph.Clear();snap=new("启动中");active=p;Render();
+  error=null;starting=true;lastLiveRate=null;snap=new("启动中");active=p;Render();
   poll=new CancellationTokenSource();var ct=poll.Token;
   try{
    if(p.FollowCC){
-    var match=await Task.Run(()=>host.ReadContextK(p.Alias,p.Port),ct);
-    ct.ThrowIfCancellationRequested();ccValues[(p.Alias,p.Port)]=match;
-    if(match!=null){p=p with{ContextK=match.Value};active=p;}
-    else Notice($"未读到唯一有效的 CC Switch 配置，沿用本地 {p.ContextK}K");
-    if(draft?.FollowCC==true&&p.Alias==draft.Alias&&p.Port==draft.Port)SetPlan(draft,settings.Selected);
+    ++ccRevision;
+    var result=await Task.Run(()=>CcSwitchContext.Read(p.Alias,p.Port),ct);
+    ct.ThrowIfCancellationRequested();
+    ccValues[(p.Alias,p.Port)]=result.ContextK;ccNotes[(p.Alias,p.Port)]=result.Note;Log(result.Note);
+    p=TokenBudget.Resolve(p,result.ContextK);active=p;
+    if(result.ContextK==null)Notice($"CC Switch 未匹配，已回退本地 {p.ContextK}K");
+    if(draft?.FollowCC==true&&p.Alias==draft.Alias&&p.Port==draft.Port)SetPlan(draft,ProfileTarget,editing:true,refreshCc:false);
    }
+   Log($"每路上下文 {p.ContextK}K，内置对话输出上限 {p.MaxTokens}，含思考和正文。"+(p.FollowCC?$"CC Switch 备用长度 {TokenBudget.Local(p)}K。":"固定长度。"));
    await Task.Run(()=>host.StartAsync(p,Store.Temp,ct),ct);
    ct.ThrowIfCancellationRequested();
    if(poll==null||poll.Token!=ct)return;
@@ -554,13 +640,14 @@ public partial class Shell:Window {
     catch(Exception e) when(!ct.IsCancellationRequested){Log(e.Message);fresh=new("监控暂不可用");}
     ct.ThrowIfCancellationRequested();
     if(!host.Alive){
-     usage.End();active=null;waitForIdle=false;pending=null;poll?.Dispose();poll=null;
+     usage.End();speeds.Flush();RefreshChart(true);active=null;waitForIdle=false;pending=null;poll?.Dispose();poll=null;
      snap=new("已退出");error="引擎意外退出，请打开运行日志检查原因。";Log(error);Render();return;
     }
     snap=fresh;
-    if(active!=null)usage.Observe(active,fresh.Usage,DateTimeOffset.Now);
+    var at=DateTimeOffset.Now;
+    if(active!=null)usage.Observe(active,fresh.Usage,at);
     if(fresh.Ready){knownGood=active;everReady=true;}
-    Graph.Push(snap.Speed);
+    RecordSpeed(fresh,at);RefreshChart();
     bool expired=ObserveIdle(fresh);
     Render();
     idle=waitForIdle&&IdleWindow.IsIdle(fresh,workloads.Busy)?idle+1:0;
@@ -579,7 +666,9 @@ public partial class Shell:Window {
      }else idleWindow.Reset();
      idle=0;
     }
-    await Task.Delay((!IsVisible||WindowState==WindowState.Minimized)&&floating==null&&!waitForIdle?3000:snap.Ready?980:600,ct);
+    bool backgroundIdle=(!IsVisible||WindowState==WindowState.Minimized)&&floating==null&&!waitForIdle&&
+        snap.Ready&&snap.Running==0&&(snap.Speed is null or 0)&&!workloads.Busy;
+    await Task.Delay(backgroundIdle?2000:snap.Ready?980:600,ct);
    }
   }catch(OperationCanceledException)when(ct.IsCancellationRequested){}
   catch(Exception ex){Failure(ex);}
@@ -598,7 +687,7 @@ public partial class Shell:Window {
   }catch(Exception ex){Log("结束前计量不可用  "+ex.Message);}
   try{await Task.Run(host.StopAsync);}
   catch(Exception e){Failure(e);next=null;}
-  finally{usage.End();starting=false;stopping=false;active=null;poll?.Dispose();poll=null;snap=new("已停止");Graph.Clear();Render();}
+  finally{usage.End();speeds.Flush();RefreshChart(true);starting=false;stopping=false;active=null;poll?.Dispose();poll=null;snap=new("已停止");Render();}
   if(next!=null&&!closing)await Launch(next);
  }
 
@@ -615,7 +704,7 @@ public partial class Shell:Window {
   if(slotViews.Count!=n){
    Table.Children.Clear();slotViews.Clear();
    for(int i=0;i<n;i++){
-    var row=new Border{BorderBrush=Ui.Line,BorderThickness=new(0,1,0,0),Height=37}.At(Table);
+    var row=new Border{BorderBrush=Ui.Line,BorderThickness=new(0,1,0,0),Height=33}.At(Table);
     var grid=SlotGrid();row.Child=grid;
     var name=T((i+1).ToString("00"),13,Gray,true).At(grid);
     var stack=new StackPanel{Orientation=Orientation.Horizontal}.At(grid,1);
@@ -644,17 +733,31 @@ public partial class Shell:Window {
  }
  readonly Stopwatch loadingClock=new();
  bool everReady;
+ bool LoadingModel=>active!=null&&!stopping&&!snap.Ready&&!everReady;
+ double? StageProgress=>LoadingModel&&snap.Load is >=0 and <=100?snap.Load:null;
+ void UpdateLoadTime(){
+  var elapsed=loadingClock.Elapsed;
+  LoadTime.Text=$"已用 {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
+ }
  void RenderLoading(){
-  bool loading=active!=null&&!stopping&&!snap.Ready&&!everReady;
-  Graph.Visibility=loading?Visibility.Hidden:Visibility.Visible;
+  // Loading replaces only the metrics that don't exist yet. Keep the chart
+  // and the report controls visible at the same position throughout startup.
+  bool loading=LoadingModel;
+  GenerationMetrics.Visibility=loading?Visibility.Collapsed:Visibility.Visible;
   LoadPanel.Visibility=loading?Visibility.Visible:Visibility.Collapsed;
-  LoadBar.IsIndeterminate=loading&&!snap.Load.HasValue;
+  var percent=StageProgress;
+  LoadBar.IsIndeterminate=loading&&!percent.HasValue;
+  LoadBar.Value=percent??0;
   if(!loading)return;
   var p=active!;
-  LoadBar.Value=snap.Load is double n&&double.IsFinite(n)?Math.Clamp(n,0,100):0;
-  LoadStage.Text=$"{snap.State}    ·    {p.Engine.Kind}  {p.Engine.Version}";
-  LoadTime.Text=(snap.Load.HasValue?$"{LoadBar.Value:0.#}%     ":"")+$"已用 {loadingClock.Elapsed:mm\\:ss}";
-  LoadNote.Text=p.Model.Name+"     ·     "+(snap.Load.HasValue?"引擎上报进度":p.Engine.Kind=="Strata"?"首次准备可能较久，可打开日志查看详情":"等待引擎上报进度");
+  LoadStage.Text=snap.State;
+  LoadStage.ToolTip=snap.State;
+  LoadPercent.Text=percent.HasValue?$"本阶段  {percent:0.#}%":"";
+  UpdateLoadTime();
+  LoadBar.ToolTip=percent.HasValue?"按引擎上报的当前阶段进度显示。切换阶段时可能从头开始。":"引擎尚未上报百分比，正在等待就绪。";
+  System.Windows.Automation.AutomationProperties.SetHelpText(LoadBar,(string)LoadBar.ToolTip);
+  LoadNote.Text=$"{BrandName(p.Engine.Kind)}  {p.Engine.Version}    ·    {p.Model.Name}";
+  if(!percent.HasValue&&p.Engine.Kind=="Strata")LoadNote.Text+="    ·    首次准备可能较久";
   LoadNote.ToolTip=LoadNote.Text;
  }
  void Render(){
@@ -665,17 +768,20 @@ public partial class Shell:Window {
   EnginePrompt.Text=detected.Count==0?"尚未安装引擎":Models.SelectedItem==null?"选择已检测的引擎":"查看引擎适配条件";
   bool running=active!=null,dirty=running&&draft!=null&&!Same(draft,active);
   var state=running?snap.State:error!=null?"需要检查":draft!=null?"准备就绪":"等待选择";
-  CurrentState.Text=state+(snap.Load is double pct&&!snap.Ready?$"  {pct:0}%":"");CurrentState.Foreground=error!=null?Red:Accent;
+  CurrentState.Text=LoadingModel?"正在加载模型":state;CurrentState.Foreground=error!=null?Red:Accent;
   StateDot.Fill=error!=null?Red:running?Accent:Brushes.DarkGray;
-  CurrentHint.Text=dirty?$"当前运行   {active!.Model.Variant}  /  {active.Engine}":running?"":draft?.Engine.Note??"";
+  CurrentHint.Text=dirty?$"当前运行   {active!.Model.Variant}  /  {active.Engine}":
+   active?.Engine.Kind=="Gufo"&&host.GufoDraft is string mode?"推测解码 · "+StartupAdvisor.DecodeName(mode):
+   running?"":draft?.Engine.Note??"";
   MiniStatus.Visibility=current!=0&&running?Visibility.Visible:Visibility.Collapsed;
   MiniStatusText.Text=$"{active?.Alias}    {state}     {Rate(snap.Speed)}     并发  {snap.Running?.ToString()??"—"} / {snap.Capacity?.ToString()??"—"}";
   RefreshUsage();RenderLoading();
   RenderRunActions(running,dirty);
   refreshQuickMenu?.Invoke();
   UpdateStar();
-  Advanced.IsEnabled=SaveAs.IsEnabled=Concurrency.IsEnabled=Context.IsEnabled=Thinking.IsEnabled=draft!=null;
-  AdvancedText.Text=draft==null?"—":draft.KV.ToUpperInvariant()+" KV   ·   "+(draft.Engine.Kind=="llama.cpp"?draft.MaxTokens+" 输出":draft.Draft switch{"auto"=>"自动推测","off"=>"推测关闭","dflash2"=>"DFlash 2",_=>draft.Draft.ToUpperInvariant()})+"    ﹀";
+  Advanced.IsEnabled=SaveAs.IsEnabled=Concurrency.IsEnabled=Context.IsEnabled=draft!=null;
+  AdvancedText.Text=draft==null?"—":draft.KV.ToUpperInvariant()+" KV   ·   "+(draft.Engine.Kind=="llama.cpp"?"温度 "+draft.Temperature:DecodeLabel(draft))+"    ﹀";
+  RenderOptions(draft);
   Scope.Text=now?.Engine.Kind switch{"llama.cpp"=>"全部请求合计  ·  估算","Basalt" when now.Engine.Version=="0.8.0"=>"全部请求合计  ·  近 2 秒",_=>"全部请求合计"};
   Speed.Text=Num(snap.Speed);Prev.Text=Rate(snap.Previous);Read.Text=snap.Prefill.HasValue?Num(snap.Prefill,"N0")+" tok/s":"—";
   Count.Text=snap.Running?.ToString()??"—";Capacity.Text="/ "+(snap.Capacity?.ToString()??(!running?draft?.Parallel.ToString():null)??"—");
@@ -685,9 +791,20 @@ public partial class Shell:Window {
   CopyId.IsEnabled=CopyUrl.IsEnabled=now!=null;CopyUrl.ToolTip="复制接口地址。右键复制 Messages 地址";
   ApiDot.Fill=running&&snap.Ready?Accent:Paint("#AFBBBA");
   if(current==0&&IsVisible&&WindowState!=WindowState.Minimized&&SlotsCard.IsVisible)RenderTable();
-  library.SetPlan(active,draft);
+  var livePlan=active;
+  if(livePlan!=null&&snap.Ready){
+   if(snap.ImagesEnabled==false)livePlan=livePlan with{Vision="off"};
+   if(snap.ReportedContext is >=2048 and int tokens&&tokens<livePlan.ContextK*1024){
+    livePlan=livePlan with{ContextK=tokens/1024,MaxTokens=TokenBudget.Limit(tokens,livePlan.OutputOverride??livePlan.MaxTokens)};
+   }
+  }
+  library.SetPlan(livePlan,draft);
   if(current==2)UpdateEngineStatus();
-  workloads.Update(active,snap);
+  // Benchmark comparisons must distinguish MTP, DFlash 2 and ordinary generation
+  // even when the user selected the same automatic setting in the editor.
+  var measured=livePlan is {Engine.Kind:"Gufo",Draft:"auto"}&&host.GufoDraft is string selectedMode?
+   livePlan with{Draft=selectedMode}:livePlan;
+  workloads.Update(measured,snap);
   floating?.Update(active,snap,VramLabel.Text,(workloads as WorkloadController)?.CanAnswerNow==true);
  }
 }

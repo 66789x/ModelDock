@@ -16,7 +16,7 @@ public partial class Shell{
    TagAt(0) is not ContextProfile {ContextK:128,Label:"默认方案 · 128K"}||
    TagAt(1) is not ContextProfile {ContextK:256,Label:"常用方案 · 256K"}||TagAt(2)!=null)
    throw new Exception("built-in profiles");
-  var custom=original with{ContextK=64,FollowCC=false,MaxTokens=3333};
+  var custom=original with{ContextK=64,FollowCC=false,LocalContextK=null,MaxTokens=3333,OutputOverride=3333};
   SetPlan(custom with{FollowCC=true},null);
   if(Profiles.SelectedIndex!=2)throw new Exception("dynamic context marked as a fixed preset");
   Profiles.SelectedIndex=1;
@@ -200,7 +200,7 @@ public partial class Shell{
        PreferredBasalt(blackwell,"not installed")!=null)throw new Exception("Basalt device or model guard");
     CheckContextProfiles(original);
     void ClickStar()=>Star.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-    var custom=original with{Parallel=1,ContextK=8,FollowCC=false,Vision="off",MaxTokens=4096};
+    var custom=original with{Parallel=1,ContextK=64,FollowCC=false,LocalContextK=null,Vision="off",MaxTokens=4096,OutputOverride=4096};
     SetPlan(custom,null);ClickStar();
     string firstName=settings.Selected??throw new Exception("missing automatic name");
     if(settings.Profiles[firstName]!=custom||!settings.Favorites.Contains(firstName)||Star.Content as string!="★"||
@@ -217,7 +217,7 @@ public partial class Shell{
     if(settings.Selected!=firstName||settings.Profiles.Count!=1||settings.Favorites.Count!=1)throw new Exception("unstar / reuse");
     SetPlan(custom,null);ClickStar();
     if(settings.Selected!=firstName||settings.Favorites.Count!=1||settings.Profiles.Count!=1)throw new Exception("repeat star duplicated plan");
-    Edit(plan=>plan with{MaxTokens=8192});
+    Edit(plan=>plan with{MaxTokens=8192,OutputOverride=8192});
     if(settings.Selected!=null||Star.Content as string!="☆")throw new Exception("change did not detach");
     ClickStar();
     if(settings.Selected==firstName||settings.Profiles.Count!=2||settings.Profiles[firstName]!=custom||
@@ -283,7 +283,7 @@ public partial class Shell{
    foreach(var e in engines){var m=models.FirstOrDefault(x=>x.Kind==e.Kind);if(m==null)continue;ChooseModel(m,e);EngineHost.Validate(draft!);}
    ChooseModel(models.First(m=>m.Kind=="Basalt"),engines.First(e=>e.Kind=="Basalt"));
    active=draft;snap=new("正在生成",true,326.8,209.7,3,4,0,.48,15128,[new(0,"回答中",25000,395,262144,118.5,.48),new(1,"思考中",115300,2,262144,106.3,1.26),new(2,"回答中",52000,430,262144,102.8,.72)]);
-   Graph.Push(326.8);Render();
+   RecordSpeed(snap,DateTimeOffset.Now);RefreshChart(true);Render();
    await Shot(Frame,"模拟生成");
    var popup=new Floating(settings,()=>{},()=>{});popup.Update(active,snap,VramLabel.Text,true);popup.Opacity=0;popup.Show();
    await Shot((FrameworkElement)popup.Content,"悬浮");popup.Close();

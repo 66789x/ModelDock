@@ -51,13 +51,14 @@ internal static class GufoEngine
 
     static string Sidecar(RunPlan p,string pattern,string label)
     {
-        var dir=new DirectoryInfo(Path.GetDirectoryName(p.Model.Path)!);
-        bool sharded=Regex.IsMatch(dir.Name,@"(?i)^(?:UD-)?[IQT]+[0-9]");
-        foreach(var candidate in new[]{dir,sharded?dir.Parent:null})
+        foreach(var folder in GufoTuning.Folders(p.Model.Path))
+        foreach(var candidate in new[]{folder,Path.Combine(folder,label)})
         {
-            if(candidate==null) continue;
-            var items=Directory.EnumerateFiles(candidate.FullName,pattern).Where(x=>
-                (File.GetAttributes(x)&FileAttributes.ReparsePoint)==0).Take(2).ToArray();
+            if(!Directory.Exists(candidate)||(File.GetAttributes(candidate)&FileAttributes.ReparsePoint)!=0)continue;
+            var family=GufoTuning.FamilyOf(p.Model);
+            var items=Directory.EnumerateFiles(candidate,pattern).Where(x=>
+                (File.GetAttributes(x)&FileAttributes.ReparsePoint)==0 &&
+                (GufoTuning.FamilyOf(Path.GetFileName(x)) is not string source||source==family)).Take(2).ToArray();
             if(items.Length==1) return items[0];
             if(items.Length>1) throw new InvalidDataException("找到多个 "+label+"，请只在模型目录放置与主权重匹配的附件。");
         }
@@ -72,7 +73,8 @@ internal static class GufoEngine
         string dir=Path.GetDirectoryName(main)!;
         string parent=Directory.GetParent(dir)?.FullName??dir;
         string family=Regex.Replace(p.Model.Name+" "+p.Model.Family+" "+main,"[^a-zA-Z0-9]","").ToLowerInvariant();
-        bool q4=family.Contains("qwen435b"), next=family.Contains("qwen38flashnext"), q27=family.Contains("qwen3827b");
+        var knownFamily=GufoTuning.FamilyOf(p.Model);
+        bool next=knownFamily==GufoTuning.Flash;
         bool ds=family.Contains("deepseekv41flash");
         if(p.KV!="auto" || p.Fit || p.Gpu!=0)
             throw new ArgumentException("Gufo 使用原生 KV 缓存和默认 GPU，请关闭自动适配，直接设置上下文。");
@@ -109,23 +111,30 @@ internal static class GufoEngine
         }
         else if(new[]{dir,parent}.Any(d=>File.Exists(Path.Combine(d,"mmproj-BF16.gguf"))))
             throw new InvalidOperationException("Gufo 会自动加载同目录或父目录的 mmproj-BF16.gguf，无法保证关闭图片。请开启视觉，或改用 llama.cpp。");
-        switch(p.Effort)
+        if(ModelCapabilities.ServerEffort(p))switch(p.Effort)
         {
             case "none": flags.AddRange(["--think","off"]); break;
-            case "low": case "medium": case "high": flags.AddRange(["--reasoning-effort",p.Effort]); break;
+            case "on": flags.AddRange(["--think","on"]); break;
+            case "minimal": case "low": case "medium": case "high": case "xhigh": case "max":
+                flags.AddRange(["--reasoning-effort",p.Effort]); break;
             case "default": break;
             default: throw new ArgumentException("Gufo 思考强度无效。");
         }
-        switch(p.Draft)
+        var tune=GufoTuning.Inspect(p.Model);
+        var mode=p.Draft=="auto"&&tune?.Supported(p.Engine)==true?tune.Recommended:p.Draft;
+        switch(mode)
         {
-            case "auto": break; // use engine defaults, never fetch a draft model
+            case "auto": break; // unknown engine/format: retain its defaults
             case "off": flags.AddRange(["--speculative","off"]); break;
-            case "mtp" when q4 || next:
+            case "mtp" when (tune?.Family??knownFamily) is GufoTuning.Qwen4 or GufoTuning.Flash:
                 flags.AddRange(["--speculative","mtp"]);
-                if(next) flags.AddRange(["--mtp-model",Sidecar(p,"*mtp*shared*.gguf","MTP")]);
+                if(tune?.Family==GufoTuning.Flash||tune==null&&next)
+                    flags.AddRange(["--mtp-model",tune?.Mtp??Sidecar(p,"*mtp*shared*.gguf","MTP")]);
                 break;
-            case "dflash2" when q4 || next || q27:
-                flags.AddRange(["--speculative","dflash2","--dflash-model",Sidecar(p,"*dflash2*.gguf","DFlash2")]);
+            case "dflash2" when tune!=null || knownFamily!=null:
+                if(tune!=null&&tune.D2==null)
+                    throw new InvalidDataException($"请将完整的 {tune.D2Name} 放到主模型旁，或选择自动推测解码。");
+                flags.AddRange(["--speculative","dflash2","--dflash-model",tune?.D2??Sidecar(p,"*dflash2*.gguf","DFlash2")]);
                 break;
             default: throw new ArgumentException("此 Gufo 模型不支持所选推测解码方式，请用自动或关闭。");
         }

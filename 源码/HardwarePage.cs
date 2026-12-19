@@ -186,10 +186,11 @@ public partial class Shell {
   var title=T($"{selected.Model.Family}   /   {BrandName(selected.Engine.Kind)}  {selected.Engine.Version}   ·   {selected.Engine.Backend}",14,Ink,true).At(header);
   title.ToolTip=selected.Model.Path;
   var state=T("",12,Accent,true).At(header,1);
-  var section=Columns(-1,1,-1,1,-1,1,-1).At(advice);section.Margin=new(0,13,0,0);
-  var values=new TextBlock[4];
-  var detail=new TextBlock[4];
-  for(int i=0;i<4;i++){
+  var tune=Tuning(selected);
+  var section=Columns(-1,1,-1,1,-1,1,-1,1,-1).At(advice);section.Margin=new(0,13,0,0);
+  var values=new TextBlock[5];
+  var detail=new TextBlock[5];
+  for(int i=0;i<values.Length;i++){
    if(i!=0)new Border{Background=Line}.At(section,i*2-1);
    var column=new StackPanel{Margin=new(i==0?0:18,0,9,0)}.At(section,i*2);
    values[i]=T("—",14,Accent,true).At(column);
@@ -200,13 +201,39 @@ public partial class Shell {
   capacity.ToolTip="模型包按扫描索引统计主权重、分卷及 PLE、视觉、MTP 等附件，不含外置分词器。磁盘大小与实际显存占用不同。";
   var reason=T("",12,Muted).At(advice);reason.Margin=new(0,6,0,0);
   reason.TextWrapping=TextWrapping.Wrap;
+  if(tune!=null){
+   Divider(advice,10);
+   var row=Columns(-1,0,0).At(advice);
+   bool supported=tune.Supported(selected.Engine);
+   var explanation=supported?tune.Message+"。"+tune.Notes:$"当前版本未核实推测解码支持，请检查 GUFO 更新。{tune.Notes}";
+   var prompt=T(explanation,12,Gray).At(row);prompt.TextWrapping=TextWrapping.Wrap;
+   var source=B("实测说明 ↗",()=>Open(tune.Evidence),"Link").At(row,1);
+   source.ToolTip="查看 GUFO 的测试条件和不同任务表现，实际速度以本机测试为准";
+   if(supported&&tune.D2==null){
+    var get=B("获取草稿 ↗",()=>Open(tune.FileUrl),"Link").At(row,2);
+    get.ToolTip="打开 Hugging Face 文件页，下载到主模型旁，然后在模型仓库点「重新扫描」";
+    var instructions=T($"将 {tune.D2Name} 放入主模型目录后重新扫描。",12,Muted).At(advice);
+    instructions.TextWrapping=TextWrapping.Wrap;
+   }
+  }else if(StartupAdvisor.BasaltReference(selected)||selected.Engine.Kind=="Strata"&&
+    selected.Model.Family.Equals("Qwen4-35B-A3B",StringComparison.OrdinalIgnoreCase)){
+   bool basalt=selected.Engine.Kind=="Basalt";
+   string url=basalt?"https://github.com/jesdga95/basalt/blob/v0.8.0/docs/models/qwen4-35b-a3b.md":"https://github.com/Niko1221/Strata/blob/main/docs/QWEN4_35B.md";
+   var row=Columns(-1,0).At(advice);
+   T(basalt?StartupAdvisor.PreferNvfp4(selected,info)?
+    selected.Engine.Version=="0.8.0"?"长上下文下选 NVFP4 KV 可减少显存占用，精度优先可选 INT8。单卡有配套草稿时自动使用 DFlash 2。":
+    "0.7.2 和 0.7.3 在 5090 Laptop 上有 INT8 超时反馈，优先使用 NVFP4 KV。":
+    "优先 INT8 KV。单卡有配套草稿时自动使用 DFlash 2，适合代码和工具调用。":
+    selected.Model.Mtp==null?"没有配套 MTP 权重，使用普通生成。":"使用 INT8 KV 和配套的自动 MTP。",12,Gray).At(row).TextWrapping=TextWrapping.Wrap;
+   B("实测说明 ↗",()=>Open(url),"Link").At(row,1);
+  }
   Button apply=null!;
   string? gufoIssue=selected.Engine.Kind=="Gufo"?gufoHardwareIssue:null;
   StartAdvice? last=null;
   apply=B("应用到运行页",Apply,"Soft").At(header,3);
   void Update(Hardware.Info? device){
    if(draft!=selected)return;
-   var verdict=StartupAdvisor.Evaluate(device,selected,knownGood,active,gufoIssue);
+   var verdict=StartupAdvisor.Evaluate(device,selected,knownGood,active,gufoIssue,tune);
    if(device!=null){
     string gpu=device.Shared||selected.Engine.Kind=="Gufo"?"共享内存只计一次":selected.Engine.Backend=="CPU"?"CPU 后端":
         device.Vused.HasValue&&device.Vram>0?$"显存可用 {Math.Max(0,device.Vram-device.Vused.Value):N1} GiB":"显存可用量未上报";
@@ -222,10 +249,11 @@ public partial class Shell {
    reason.Text=verdict.Reason;
    reason.Foreground=verdict.Warning?Paint("#A45D13"):Muted;
    reason.ToolTip="保守预算先留出 4 GiB 物理内存、2 GiB 提交余量和 2 GiB 独立显存，再与整包大小比较。实际峰值随量化、映射、KV 和卸载方式变化。";
-   string[] labels=["并发","每路上下文","图片理解","KV 缓存"];
-   string[] SettingsOf(RunPlan plan)=>[$"{plan.Parallel} 路",$"{plan.ContextK}K",StartupAdvisor.VisionName(plan.Vision),StartupAdvisor.CacheName(plan.KV)];
+   string[] labels=["并发","每路上下文","图片理解","KV 缓存","推测解码"];
+   string[] SettingsOf(RunPlan plan)=>[$"{plan.Parallel} 路",$"{plan.ContextK}K",StartupAdvisor.VisionName(plan.Vision),StartupAdvisor.CacheName(plan.KV),
+    plan.Engine.Kind=="llama.cpp"?"—":plan.Draft=="auto"&&tune?.Supported(plan.Engine)==true?DecodeLabel(plan):StartupAdvisor.DecodeName(plan.Draft)];
    var before=SettingsOf(selected);var after=p!=null?SettingsOf(p):null;
-   for(int i=0;i<4;i++){
+   for(int i=0;i<values.Length;i++){
     values[i].Text=labels[i]+"    "+(after?[i]??"—");
     detail[i].Text="当前    "+before[i];
    }
@@ -239,8 +267,15 @@ public partial class Shell {
    try{
     var device=hardware.Read(selected.Gpu);
     if(selected.Engine.Kind=="Gufo")gufoIssue=EngineHost.GufoHardwareIssue();
+    if(selected.Engine.Kind=="Gufo"&&GufoTuning.Inspect(selected.Model)!=tune){
+     Notice("模型附件已变化，正在重新扫描，请稍后再应用建议");
+     _=Refresh();return;
+    }
     Update(device);
     if(last?.Candidate is not RunPlan candidate){Notice(last?.Reason??"未取得可用的启动建议");return;}
+    // Keep automatic fallback active if the user later adds or removes the drafter.
+    if(selected.Draft=="auto"&&tune?.Supported(selected.Engine)==true&&candidate.Draft==tune.Recommended)
+     candidate=candidate with{Draft="auto"};
     StartupAdvisor.Validate(candidate);
     SetPlan(candidate,null);Navigate(0);
     Notice("已按当前余量填入配置，未改动已保存方案或正在运行的模型");

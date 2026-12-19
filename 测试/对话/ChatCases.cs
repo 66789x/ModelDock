@@ -214,6 +214,28 @@ public sealed partial class WorkloadController
             "stop button before first token restores files and message");
         ResetChat();RefreshChat();
         CheckCase(!HasDraft && !HasConversation && files.Count==0 && turns.Count==0 && !copyChat.IsEnabled,"clear resets chat state");
+        var detached=new WorkloadController(dir);
+        int changes=0;
+        detached.CapabilitiesChanged+=()=>changes++;
+        detached.Update(active,new Snapshot("就绪",true));
+        using(var probe=await server.AcceptTcpClientAsync(ct))
+        {
+            var get=await ReadRequest(probe,ct);
+            CheckCase(get.StartsWith("GET /v1/models ")&&detached.chat.Children.Count==0,
+                "capability check runs before opening chat and never posts a prompt");
+            var response="""{"data":[{"id":"qwen4","architecture":{"input_modalities":["text"]},"reasoning":{"supported_efforts":["none","low","high","max"],"default_effort":"high"}}]}""";
+            await probe.GetStream().WriteAsync(Encoding.UTF8.GetBytes(
+                $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {response.Length}\r\nConnection: close\r\n\r\n"+response),ct);
+            await WaitFor(()=>changes==1);
+        }
+        detached.InitChat();detached.RefreshChat();
+        CheckCase(!detached.attach.IsEnabled&&detached.levels.SequenceEqual(["none","default","low","high","xhigh"])&&
+            detached.effort.SelectedItem as string=="默认","chat honors advertised levels and loaded vision state");
+        detached.effort.SelectedIndex=2;
+        detached.Update(active! with{MaxTokens=65536},new Snapshot("就绪",true));
+        CheckCase(detached.effort.SelectedIndex==2&&!server.Pending(),"output edits retain per-chat effort without extra probes");
+        detached.Update(null,new Snapshot("未启动"));
+        CheckCase(changes==2&&detached.Capabilities==null&&!detached.effort.IsEnabled,"unloading resets the active capabilities");
     }
 
     static async Task<string> ReadRequest(TcpClient client,CancellationToken ct)

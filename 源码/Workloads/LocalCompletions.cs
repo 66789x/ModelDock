@@ -30,7 +30,6 @@ internal sealed record PromptTurn(string Role, string Text, string? ImageUri = n
 internal sealed record CompletionDelta(string Answer, string Reasoning, string? RequestId);
 public sealed record CompletionStats(int Prompt, int Cached, int Generated, double PromptMs, double GenerateMs,
     double? FirstMs, double ElapsedMs, string Finish);
-internal sealed record WorkloadCaps(bool? Vision,string[]? Efforts);
 
 // Some templates put a leading <think> segment in the content stream. Delimiters can span chunks.
 // Literal tags in a normal answer, including code examples, must remain untouched.
@@ -119,10 +118,49 @@ internal static class LocalCompletions
         using var props = await response.Content.ReadFromJsonAsync<JsonDocument>(timeout.Token).ConfigureAwait(false);
         if (props==null || Field(props.RootElement,"data") is not {ValueKind: JsonValueKind.Array} models) return null;
         var row=models.EnumerateArray().FirstOrDefault(item=>Text(item,"id")==alias);
+        if(row.ValueKind!=JsonValueKind.Object)return null;
         var inputs=Field(Field(row,"architecture"),"input_modalities");
-        var efforts=Field(Field(row,"reasoning"),"supported_efforts");
+        var reasoning=Field(row,"reasoning");
+        var efforts=Field(reasoning,"supported_efforts");
+        string level=Text(reasoning,"default_effort");
         return new(inputs.ValueKind==JsonValueKind.Array?inputs.EnumerateArray().Any(e=>e.ToString()=="image"):null,
-            efforts.ValueKind==JsonValueKind.Array?efforts.EnumerateArray().Select(e=>e.ToString()).ToArray():null);
+            EffortList(efforts),level.Length==0?null:level);
+    }
+
+    static string[]? EffortList(JsonElement values)=>values.ValueKind==JsonValueKind.Array?
+        values.EnumerateArray().Where(v=>v.ValueKind==JsonValueKind.String).Select(v=>v.GetString()!)
+            .Where(v=>v is "none" or "off" or "on" or "minimal" or "low" or "medium" or "high" or "xhigh" or "max")
+            .Select(v=>v=="off"?"none":v).Distinct().ToArray():null;
+
+    // /props reports the loaded projector, not merely the presence of a file.
+    // llama.cpp separately tests which levels render different prompts. A template
+    // can have an enable_thinking switch without supporting any independent levels.
+    internal static WorkloadCaps ReadProps(JsonElement root,bool llama)
+    {
+        bool? images=Field(Field(root,"modalities"),"vision").ValueKind switch
+        {
+            JsonValueKind.True=>true,JsonValueKind.False=>false,_=>null
+        };
+        if(!llama)return new(images,null);
+        var template=Text(root,"chat_template");
+        var caps=Field(root,"chat_template_caps");
+        var levels=EffortList(Field(caps,"reasoning_effort_levels"));
+        var rejected=EffortList(Field(caps,"reasoning_effort_rejected"));
+        if(rejected!=null&&levels!=null)levels=levels.Except(rejected).ToArray();
+        bool? toggle=template.Length>0?template.Contains("enable_thinking",StringComparison.Ordinal):null;
+        return new(images,levels,null,toggle);
+    }
+
+    internal static async Task<WorkloadCaps?> ModelCapsAsync(RunPlan plan,CancellationToken ct)
+    {
+        if(plan.Engine.Kind is not ("llama.cpp" or "Gufo"))
+            return await ModelCapsAsync(plan.Port,plan.Alias,ct).ConfigureAwait(false);
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        using var response=await Http.GetAsync(Url(plan.Port,"props"),timeout.Token).ConfigureAwait(false);
+        if(!response.IsSuccessStatusCode)return null;
+        using var props=await response.Content.ReadFromJsonAsync<JsonDocument>(timeout.Token).ConfigureAwait(false);
+        return props==null?null:ReadProps(props.RootElement,plan.Engine.Kind=="llama.cpp");
     }
 
     public static async Task AnswerAsync(int port, string requestId, CancellationToken ct)
@@ -151,7 +189,8 @@ internal static class LocalCompletions
         string effort, int maxTokens, double? temperature, bool benchmark, Action<CompletionDelta>? receive, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMinutes(30));
+        var idleLimit=TimeSpan.FromMinutes(30);
+        timeout.CancelAfter(idleLimit);
         var token = timeout.Token;
         var body = new Dictionary<string,object>
         {
@@ -162,15 +201,21 @@ internal static class LocalCompletions
         if (benchmark) body["seed"] = 42;
         if (effort is "none" or "off")
         {
-            body["enable_thinking"] = false;
             body["reasoning_effort"] = "none";
             body["chat_template_kwargs"] = new { enable_thinking = false };
         }
-        else if (effort is "low" or "medium" or "high") body["reasoning_effort"] = effort;
+        else if(effort=="on")body["chat_template_kwargs"]=new { enable_thinking=true };
+        else if(effort is "minimal" or "low" or "medium" or "high" or "xhigh" or "max")
+        {
+            body["reasoning_effort"]=effort;
+            // Explicitly undo a server-wide --reasoning off for this request.
+            body["chat_template_kwargs"]=new { enable_thinking=true };
+        }
 
         using var post = new HttpRequestMessage(HttpMethod.Post, Url(port, "v1/chat/completions")) { Content = JsonContent.Create(body) };
         long start = Stopwatch.GetTimestamp();
         using var response = await Http.SendAsync(post, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        timeout.CancelAfter(idleLimit);
         await CheckAsync(response, token).ConfigureAwait(false);
         string? id = response.Headers.TryGetValues("X-Request-Id", out var ids) ? ids.FirstOrDefault() : null;
         if (!string.IsNullOrWhiteSpace(id)) receive?.Invoke(new("","",id));
@@ -197,6 +242,8 @@ internal static class LocalCompletions
             string payload = line[5..].Trim();
             if (payload == "[DONE]") { done = true; break; }
             if (payload.Length == 0) continue;
+            // A long generation can take hours. Ignore blank lines and keepalive comments.
+            timeout.CancelAfter(idleLimit);
             using var chunk = JsonDocument.Parse(payload);
             var root = chunk.RootElement;
             var error = Field(root,"error");

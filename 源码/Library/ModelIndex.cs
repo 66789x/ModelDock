@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
@@ -63,7 +64,7 @@ internal static class ModelIndex
         OperatingSystem.IsWindows() && GetFileInformationByHandle(s.SafeFileHandle,out var id) && (id.High|id.Low)!=0?
         $"{id.Volume:x8}:{id.High:x8}{id.Low:x8}":s.Name;
 
-    // Read only the descriptor table. Never load tensor bytes or map a model to display the library.
+    // Read the descriptor table and a bounded metadata prefix. Never map or load model weights.
     private static Header Inspect(FileStream stream,long timestamp)
     {
         Span<byte> b=stackalloc byte[64];
@@ -77,6 +78,7 @@ internal static class ModelIndex
             ".gguf"=>b.StartsWith("GGUF"u8),
             _=>false
         });
+        long metadata=0,metadataBytes=0;
         if(valid&&read==64&&b.StartsWith("BASALTMF"u8))
         {
             int count=(int)Math.Min(1024u,BinaryPrimitives.ReadUInt32LittleEndian(b[12..]));
@@ -86,13 +88,51 @@ internal static class ModelIndex
                     var length=BinaryPrimitives.ReadInt64LittleEndian(part[72..]);
                     if(length<=0||length>stream.Length-visionSize-configSize)continue;
                     if(part.StartsWith("vision/mmproj"u8))images=true;
+                    if(part.StartsWith("meta\0"u8))
+                    {
+                        metadata=BinaryPrimitives.ReadInt64LittleEndian(part[64..]);
+                        metadataBytes=length;
+                    }
                     if(part.StartsWith("vision/"u8))visionSize+=length;
                     else if(part.StartsWith("tokenizer/"u8)||part.StartsWith("meta"u8)||part.StartsWith("dense.index"u8)||part.StartsWith("experts.layout"u8))configSize+=length;
                 }
         }
         string? modelName=null;
         int? context=valid&&b.StartsWith("GGUF"u8)?GgufContext(stream,out modelName):null;
+        if(metadata>=64&&metadataBytes>0&&metadata<=stream.Length-metadataBytes)
+            context=BasaltContext(stream,metadata,metadataBytes,out modelName);
         return new(stream.Length,timestamp,valid,images,context,visionSize,configSize,modelName);
+    }
+
+    // A Basalt meta section can contain millions of tokenizer entries. Only the prefix
+    // up to gguf_kv.<architecture>.context_length is relevant for the run controls.
+    private static int? BasaltContext(Stream stream,long offset,long length,out string? name)
+    {
+        name=null;
+        stream.Position=offset;
+        byte[] bytes=new byte[Math.Min(65536L,length)];
+        int count=stream.ReadAtLeast(bytes,bytes.Length,throwOnEndOfStream:false);
+        var reader=new Utf8JsonReader(bytes.AsSpan(0,count),isFinalBlock:false,state:default);
+        bool inKv=false;
+        try
+        {
+            while(reader.Read())
+            {
+                if(reader.TokenType==JsonTokenType.EndObject&&reader.CurrentDepth==1)inKv=false;
+                if(reader.TokenType!=JsonTokenType.PropertyName)continue;
+                if(reader.CurrentDepth==1&&reader.ValueTextEquals("name"u8)&&reader.Read())
+                {
+                    if(reader.TokenType==JsonTokenType.String&&reader.ValueSpan.Length is >0 and <=256 &&
+                       reader.GetString()?.Trim() is {Length:>0} label&&!label.Any(char.IsControl))name=label;
+                }
+                else if(reader.CurrentDepth==1&&reader.ValueTextEquals("gguf_kv"u8))
+                    inKv=reader.Read()&&reader.TokenType==JsonTokenType.StartObject;
+                else if(inKv&&reader.CurrentDepth==2&&reader.ValueSpan.EndsWith(".context_length"u8)&&reader.Read()&&
+                        reader.TokenType==JsonTokenType.Number&&reader.TryGetInt32(out int value)&&value>0)return value;
+            }
+        }
+        catch(JsonException) { /* An old or incomplete pack has no reliable native window. */ }
+        return null;
     }
 
     // Bound inspection by both bytes and entry count. A tokenizer can occupy hundreds of MB.
@@ -271,7 +311,7 @@ internal static class ModelIndex
                     if(f.Attributes.HasFlag(FileAttributes.ReparsePoint))continue;
                     using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
                     string key=Identity(stream);
-                    string visit="header4:"+key+f.Extension.ToLowerInvariant();
+                    string visit="header5:"+key+f.Extension.ToLowerInvariant();
                     if(!next.TryGetValue(visit,out var h))
                     {
                         if(!cache.TryGetValue(visit,out h)||h.Modified!=f.LastWriteTimeUtc.Ticks||h.Size!=stream.Length)
@@ -329,7 +369,8 @@ internal static class ModelIndex
                 if(family=="")family=Path.GetFileNameWithoutExtension(main.Name);
                 var packed=names.Select(n=>files[n]).Concat(new[]{ple,vision,mtp}.OfType<Entry>()).ToArray();
                 string label=family==variant?family:family+"   /   "+variant;
-                var model=new ModelPack(label,main.Path,kind,family,variant,vision?.Path,ple?.Path,mtp?.Path,tokenizer,packed.Sum(x=>x.Size));
+                var model=new ModelPack(label,main.Path,kind,family,variant,vision?.Path,ple?.Path,mtp?.Path,tokenizer,packed.Sum(x=>x.Size))
+                    {NativeContext=main.Context,HasEmbeddedVision=kind=="Basalt"?main.Images:null};
                 candidates.Add(new(model,packed,main.Images||vision!=null,group.Select(x=>x.Path).ToArray()));
             }
             if(candidates.Count>0)

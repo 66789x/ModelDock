@@ -29,45 +29,50 @@ internal static class PortableSetup
         }
     }
 
-    // Called only by the running desktop app. A later launch in the same place
-    // respects deletion of the shortcut. A different copy gets its own link.
+    // A stored key does not mean the link still exists on this desktop.
+    // Check numbered links before filling gaps left by other portable copies.
     internal static bool CreateShortcut(Settings settings,string desktop,string executable)
     {
+        if(!File.Exists(executable) || !Directory.Exists(desktop))return false;
         var key=Key(executable.ToUpperInvariant());
-        if(settings.ShortcutLocationKey==key || !File.Exists(executable) || !Directory.Exists(desktop))return false;
         var shellType=Type.GetTypeFromProgID("WScript.Shell",throwOnError:true)!;
         dynamic shell=Activator.CreateInstance(shellType)!;
-        for(int n=1;n<=100;n++)
+        foreach(var link in Directory.EnumerateFiles(desktop,"ModelDock*.lnk"))
         {
-            var link=Path.Combine(desktop,n==1?"ModelDock.lnk":$"ModelDock ({n}).lnk");
-            if(Path.Exists(link))
+            try
             {
-                try
-                {
-                    dynamic existing=shell.CreateShortcut(link);
-                    if(!string.Equals((string)existing.TargetPath,executable,StringComparison.OrdinalIgnoreCase)
-                        || !string.IsNullOrEmpty((string)existing.Arguments))continue;
-                }
-                catch(System.Runtime.InteropServices.COMException){continue;}
+                dynamic existing=shell.CreateShortcut(link);
+                if(!string.Equals((string)existing.TargetPath,executable,StringComparison.OrdinalIgnoreCase)
+                    || !string.IsNullOrEmpty((string)existing.Arguments))continue;
+                if(settings.ShortcutLocationKey==key)return false;
+                settings.ShortcutLocationKey=key;
+                return true;
             }
-            else
+            catch(Exception e) when(e is System.Runtime.InteropServices.COMException or IOException or UnauthorizedAccessException)
             {
-                var temp=Path.Combine(desktop,$".ModelDock-{Guid.NewGuid():N}.lnk");
-                try
-                {
-                    dynamic shortcut=shell.CreateShortcut(temp);
-                    shortcut.TargetPath=executable;
-                    shortcut.WorkingDirectory=Path.GetDirectoryName(executable)!;
-                    shortcut.IconLocation=executable+",0";
-                    shortcut.Description="ModelDock 模型管理器";
-                    shortcut.Save();
-                    File.Move(temp,link);
-                }
-                finally{if(File.Exists(temp))File.Delete(temp);}
+                // Leave inaccessible or malformed links untouched.
             }
-            settings.ShortcutLocationKey=key;
-            return true;
         }
-        throw new IOException("桌面已有同名快捷方式。");
+        var temp=Path.Combine(desktop,$".ModelDock-{Guid.NewGuid():N}.lnk");
+        try
+        {
+            dynamic shortcut=shell.CreateShortcut(temp);
+            shortcut.TargetPath=executable;
+            shortcut.WorkingDirectory=Path.GetDirectoryName(executable)!;
+            shortcut.IconLocation=executable+",0";
+            shortcut.Description="ModelDock 模型管理器";
+            shortcut.Save();
+            for(int n=1;n<=100;n++)
+            {
+                var link=Path.Combine(desktop,n==1?"ModelDock.lnk":$"ModelDock ({n}).lnk");
+                if(Path.Exists(link))continue;
+                try{File.Move(temp,link);}
+                catch(IOException) when(Path.Exists(link)){continue;} // Another copy started concurrently.
+                settings.ShortcutLocationKey=key;
+                return true;
+            }
+            throw new IOException("桌面已有同名快捷方式。");
+        }
+        finally{if(File.Exists(temp))File.Delete(temp);}
     }
 }

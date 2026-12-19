@@ -23,6 +23,7 @@ internal sealed record Settings{
  public bool IdleUnloadEnabled{get;set;}=true;
  public int IdleUnloadMinutes{get;set;}=IdleWindow.DefaultMinutes;
  public TokenUnit UsageUnit{get;set;}=TokenUnit.Auto;
+ public SpeedPeriod ChartPeriod{get;set;}=SpeedPeriod.Last24Hours;
  public bool WatchModels{get;set;}=true;
  public bool Mini{get;set;}
  public bool Narrow{get;set;}
@@ -85,7 +86,7 @@ static class Store{
  static bool readOnly,useBackup;
  static bool Valid(Settings p){
   static bool Plan(RunPlan? item)=>item is {Engine:{Path:not null,Kind:not null,Version:not null},Model:{Name:not null,Path:not null,Kind:not null,Family:not null,Variant:not null},
-     Alias:not null,KV:not null,Effort:not null,Vision:not null,Parallel:>=1 and <=64,ContextK:>0,Port:>=1 and <=65535};
+     Alias:not null,KV:not null,Effort:not null,Vision:not null,Parallel:>=1 and <=64,ContextK:>=2 and <=1024,Port:>=1 and <=65535};
   return p is {Roots:not null,EngineRoot:not null,Recent:not null,Profiles:not null}&&
    p.Roots.All(x=>!string.IsNullOrWhiteSpace(x))&&(p.Last==null||Plan(p.Last))&&p.Recent.All(Plan)&&p.Profiles.Values.All(Plan);
  }
@@ -100,9 +101,16 @@ static class Store{
      p=p.MapPaths(DefaultFolders.ToLocal);
      p.EngineFolders=p.EngineFolders.Where(x=>Path.IsPathFullyQualified(x.Value??"")).ToDictionary(x=>x.Key,x=>x.Value);
      if(p.LayoutVersion==0)PortableSetup.Upgrade(p);
+     // Older versions persisted only the last effective CC value. It is the
+     // only available local fallback until the user chooses another one.
+     static RunPlan UpgradeBudget(RunPlan plan)=>TokenBudget.Resolve(plan,plan.ContextK);
+     if(p.Last!=null)p.Last=UpgradeBudget(p.Last);
+     p.Recent=p.Recent.Select(UpgradeBudget).ToList();
+     p.Profiles=p.Profiles.ToDictionary(item=>item.Key,item=>UpgradeBudget(item.Value));
      p.Roots=p.Roots.Select(Path.TrimEndingDirectorySeparator).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
      if(p.IdleUnloadMinutes is <1 or >IdleWindow.MaxMinutes)p.IdleUnloadMinutes=IdleWindow.DefaultMinutes;
      if(!Enum.IsDefined(p.UsageUnit))p.UsageUnit=TokenUnit.Auto;
+     if(!Enum.IsDefined(p.ChartPeriod))p.ChartPeriod=SpeedPeriod.Last24Hours;
      if(path!=Config){useBackup=true;Warning="已从备份恢复设置，原配置将单独保留";}
      return p;
     }
@@ -112,12 +120,12 @@ static class Store{
   if(failed){readOnly=true;Warning="设置与备份均无法读取，本次使用临时配置，原文件已保留";}
   return new();
  }
- public static void Save(Settings p){
-  if(readOnly)return;
+ public static bool Save(Settings p){
+  if(readOnly)return false;
   if(!Valid(p))throw new InvalidDataException("配置无效，已保留原文件");
   var tmp=Config+".tmp";File.WriteAllText(tmp,JsonSerializer.Serialize(p.MapPaths(DefaultFolders.ToStored) with{LayoutVersion=1},Options));
   if(File.Exists(Config))File.Replace(tmp,Config,useBackup?Config+"."+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".invalid":Config+".bak");else File.Move(tmp,Config);
-  useBackup=false;
+  useBackup=false;return true;
  }
  public static void Error(Exception e){
   try{Directory.CreateDirectory(Logs);File.AppendAllText(Path.Combine(Logs,"异常.log"),$"{DateTime.Now:u} {e}\n");}catch{}

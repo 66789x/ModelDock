@@ -13,6 +13,7 @@
   <Page Include="../../源码/Theme.xaml" Link="Theme.xaml" />
   <Page Include="../../源码/MenuTheme.xaml" Link="MenuTheme.xaml" />
   <Compile Include="../../源码/Contracts.cs" Link="Contracts.cs"/>
+  <Compile Include="../../源码/Engines/ModelCapabilities.cs" Link="ModelCapabilities.cs"/>
   <Compile Include="../../源码/Workloads/*.cs" Link="%(Filename)%(Extension)" />
  </ItemGroup>
 </Project>

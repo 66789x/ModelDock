@@ -98,7 +98,7 @@ public partial class Shell {
     bool pinned=settings.Favorites.Contains(pair.Key);
     var favorite=B(pinned?"★":"☆",()=>ToggleFavorite(pair.Key),"Link");favorite.FontFamily=new("Segoe UI Symbol");favorite.FontSize=19;favorite.Foreground=pinned?Gold:Ochre;favorite.ToolTip=pinned?"取消收藏":"收藏";
     Item(profiles,pair.Key,$"{p.Model.Name}   /   {p.Engine}   /   {p.ContextK}K   /   {p.Parallel} 路",favorite,B("重命名",()=>RenameProfile(pair.Key),"Link"),B("应用",()=>{UseProfile(pair.Key);Navigate(0);},"Soft"),B("移除",()=>{
-     if(Confirm("移除方案「"+pair.Key+"」？模型文件会保留。")){settings.Profiles.Remove(pair.Key);settings.Favorites.Remove(pair.Key);if(settings.Selected==pair.Key)settings.Selected=null;if(draft!=null)SetPlan(draft,settings.Selected);Persist();Navigate(7);}
+     if(Confirm("移除方案「"+pair.Key+"」？模型文件会保留。"))RemoveProfile(pair.Key,false);
     }));
    }
   }

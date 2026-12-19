@@ -61,7 +61,7 @@ public sealed partial class WorkloadController : IWorkloads
         if (prior != current && (prior?.Model.Path != current?.Model.Path || prior?.Port != current?.Port ||
             prior?.Engine != current?.Engine || prior?.Alias != current?.Alias)) Cancel();
         if (prior != current || priorState.Ready != snapshot.Ready || priorState.State != snapshot.State ||
-            priorState.AnswerNow != snapshot.AnswerNow)
+            priorState.AnswerNow != snapshot.AnswerNow || priorState.ImagesEnabled != snapshot.ImagesEnabled)
             RefreshChat();
     }
 

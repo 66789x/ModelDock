@@ -144,6 +144,22 @@ static class Check
         var handle=Simulate("{\"data\":[{\"id\":\"model\",\"architecture\":{\"input_modalities\":[\"text\"]},\"reasoning\":{\"supported_efforts\":[\"none\"]}}]}");
         var caps=await LocalCompletions.ModelCapsAsync(port,"model",ct);
         Assert((await handle).StartsWith("GET /v1/models") && caps?.Vision==false && caps.Efforts?.Single()=="none","model capabilities scoped to alias");
+        var qwen=new RunPlan(new("Qwen4","example.basalt","Basalt"),new("Basalt","0.8.0",""),Port:port,Alias:"model");
+        handle=Simulate("""{"data":[{"id":"other","reasoning":{"supported_efforts":["medium"]}},{"id":"model","architecture":{"input_modalities":["text","image"]},"reasoning":{"default_effort":"high","supported_efforts":["max","high","low","none"]}}]}""");
+        var advertised=await LocalCompletions.ModelCapsAsync(qwen,ct);
+        await handle;
+        Assert(advertised is {Vision:true,DefaultEffort:"high"}&&
+            ModelCapabilities.Efforts(qwen,advertised).SequenceEqual(["none","default","low","high","xhigh"])&&
+            ModelCapabilities.NormalizeEffort(qwen,"medium",advertised)=="high"&&
+            ModelCapabilities.NormalizeEffort(qwen,"max",advertised)=="xhigh","actual model tiers, aliases and default");
+        var gguf=qwen with{Engine=new("llama.cpp","b13368","")};
+        handle=Simulate("""{"modalities":{"vision":false},"chat_template":"{% if enable_thinking %}","chat_template_caps":{"supports_reasoning_effort":false,"reasoning_effort_levels":[]}}""");
+        var binary=await LocalCompletions.ModelCapsAsync(gguf,ct);
+        Assert((await handle).StartsWith("GET /props")&&binary?.Vision==false&&
+            ModelCapabilities.Efforts(gguf,binary).SequenceEqual(["none","default","on"]),"loaded projector and switch-only template");
+        using(var raw=JsonDocument.Parse("""{"chat_template_caps":{"reasoning_effort_levels":["medium","low","high"],"reasoning_effort_rejected":["medium"]}}"""))
+            Assert(ModelCapabilities.Efforts(gguf,LocalCompletions.ReadProps(raw.RootElement,true))
+                .SequenceEqual(["default","low","high"]),"unsupported efforts are hidden");
         handle=Simulate(stream);
         string answer="",reason="",id="";
         var msg=new[]{new PromptTurn("user","test","data:image/png;base64,abc")};
@@ -153,6 +169,20 @@ static class Check
         Assert(got.Generated==8&&got.Prompt==7&&got.GenerateMs==40.5&&got.FirstMs>0,"timings and engine token counts");
         string req=await handle;
         Assert(req.StartsWith("POST /v1/chat/completions")&&req.Contains("image_url")&&req.Contains("high"),"image + reasoning payload");
+        foreach(var value in new[]{"default","none","on","low","high","xhigh","max"})
+        {
+            var read=Simulate(stream);
+            await LocalCompletions.StreamAsync(port,"model",msg,value,65536,null,false,null,ct);
+            var body=await read;
+            using var request=JsonDocument.Parse(body[(body.IndexOf('\n')+1)..]);
+            var root=request.RootElement;
+            bool hasLevel=root.TryGetProperty("reasoning_effort",out var level);
+            bool hasTemplate=root.TryGetProperty("chat_template_kwargs",out var args);
+            Assert(root.GetProperty("max_tokens").GetInt32()==65536&&
+                (value is "on" or "default"?!hasLevel:hasLevel&&level.GetString()==value)&&
+                (value=="default"?!hasTemplate:hasTemplate&&args.GetProperty("enable_thinking").GetBoolean()==(value!="none")),
+                "request effort "+value+" and 64K limit");
+        }
         async Task<CompletionStats> Counters(string usage)
         {
             string output="data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"+usage+"\n\ndata: [DONE]\n\n";
@@ -188,7 +218,7 @@ static class Check
         try {await LocalCompletions.StreamAsync(port,"model",msg,"none",20,0,true,null,stop.Token);throw new Exception("cancellation missed");}
         catch(OperationCanceledException){Assert(stop.IsCancellationRequested,"cancel before first token");}
         await handle;
-        var plan=new RunPlan(new("Example","demo.basalt","Basalt"),new("Basalt","0.8.0",""),Port:port);
+        var plan=new RunPlan(new("Example","demo.basalt","Basalt"),new("Basalt","0.8.0",""),Port:port,Parallel:4);
         var responder=Enumerable.Range(0,7).Select(_=>Simulate(stream)).ToArray();
         int completions=0;
         var run=await BenchRunner.RunAsync(plan,"unit",1,true,4,new Progress<string>(),ct,(source,stats)=>

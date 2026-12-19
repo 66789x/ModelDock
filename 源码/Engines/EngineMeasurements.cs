@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ModelDock;
 
@@ -27,43 +28,63 @@ internal sealed class EngineMeasurements(string kind)
     private Counts baseline,carry,last;
     private long? epoch;
     private bool uncertainBaseline;
-    private volatile string loadingStage="加载中";
+    // A log line may update the label and its measured fraction together.
+    private volatile Snapshot loading=new("加载中");
     private volatile bool ready;
     public void Loaded()=>ready=true;
-    public string LoadingStage=>loadingStage;
+    public Snapshot Loading=>loading;
+    public string LoadingStage=>loading.State;
     public void Observe(string line)
     {
         if(ready)return;
         if(kind=="Basalt"&&line.StartsWith("[server]",StringComparison.Ordinal))
         {
             var text=line.AsSpan(8).TrimStart();
-            if(text.StartsWith("planning weight allocation"))loadingStage="规划权重分配";
-            else if(text.StartsWith("starting")||text.StartsWith("placed"))loadingStage="载入模型权重";
-            else if(text.StartsWith("loaded"))loadingStage="正在启动服务";
-            else if(text.StartsWith("ready"))loadingStage="正在初始化模型";
+            if(text.StartsWith("planning weight allocation"))loading=new("规划权重分配");
+            else if(text.StartsWith("loading model weights"))
+            {
+                // Older Basalt builds also print a rounded GiB ratio. Never treat
+                // memory placement, free space or speculative acceptance as progress.
+                var m=Regex.Match(text.ToString(),@"^loading model weights\s+\[[^]]*\]\s+(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\s*GiB\b");
+                if(m.Success&&double.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,out double done)&&
+                    double.TryParse(m.Groups[2].Value,CultureInfo.InvariantCulture,out double total)&&
+                    double.IsFinite(total)&&total>0&&done<=total)
+                    loading=new("载入模型权重",Load:done/total*100);
+            }
+            else if(text.StartsWith("starting")||text.StartsWith("placed"))loading=new("载入模型权重");
+            else if(text.StartsWith("loaded")||text.StartsWith("weights  loaded"))loading=new("正在启动服务");
+            else if(text.StartsWith("ready"))loading=new("正在初始化模型");
             return;
         }
         if(kind=="Strata"){
-            if(line.Contains("Converting the model for the main engine"))loadingStage="首次准备模型缓存";
+            if(line.Contains("Preparing private model cache"))loading=new("检查模型缓存");
+            else if(line.Contains("Converting the model for the main engine"))loading=new("首次准备模型缓存");
             else if(line.Contains("layer ")&&line.Contains(" done")){
-                var layer=System.Text.RegularExpressions.Regex.Match(line,@"\blayer (\d{1,5}) done\b");
-                if(layer.Success)loadingStage="准备模型缓存  ·  已转换层 "+layer.Groups[1].Value;
+                var layer=Regex.Match(line,@"\blayer (\d{1,5}) done\b");
+                if(layer.Success)loading=new("准备模型缓存  ·  已转换层 "+layer.Groups[1].Value);
             }
-            else if(line.Contains("Making the engine pack"))loadingStage="构建本地推理包";
-            else if(line.Contains("Converting the draft layer"))loadingStage="准备推测解码组件";
-            else if(line.Contains("Converting the picture reader"))loadingStage="准备图片理解组件";
-            else if(line.Contains("loading the vision encoder"))loadingStage="载入视觉编码器";
-            else if(line.Contains("loading the model"))loadingStage="正在初始化模型";
+            else if(line.Contains("Making the engine pack"))loading=new("构建本地推理包");
+            else if(line.Contains("Converting the draft layer"))loading=new("准备推测解码组件");
+            else if(line.Contains("Converting the picture reader"))loading=new("准备图片理解组件");
+            else if(line.Contains("loading the vision encoder")||line.Contains("starting the vision encoder"))loading=new("载入视觉编码器");
+            else if(line.Contains("loading the model"))loading=new("正在初始化模型");
+            else if(line.Contains("experts loaded:"))loading=new("已载入专家权重");
+            else if(line.Contains("filling the GPU's expert cache"))loading=new("填充显存中的专家缓存");
+            else if(line.Contains("[strata] almost ready")||line.StartsWith("ready:"))loading=new("正在启动服务");
         }
         if(line.Contains("reading the model's weights",StringComparison.OrdinalIgnoreCase)||
             line.Contains("load_model: loading model",StringComparison.OrdinalIgnoreCase))
-            loadingStage="读取模型权重";
+            loading=new("读取模型权重");
+        else if(line.Contains("llama threadpool init",StringComparison.OrdinalIgnoreCase))
+            loading=new("初始化推理线程");
+        else if(line.Contains("load_model: initializing, n_slots",StringComparison.OrdinalIgnoreCase))
+            loading=new("准备并发槽位");
         else if(line.Contains("loaded multimodal model",StringComparison.OrdinalIgnoreCase))
-            loadingStage="已载入视觉组件";
+            loading=new("已载入视觉组件");
         else if(line.Contains("server_run_i: model loaded",StringComparison.OrdinalIgnoreCase))
-            loadingStage="正在启动服务";
+            loading=new("正在启动服务");
         else if(line.StartsWith("loading the model",StringComparison.OrdinalIgnoreCase))
-            loadingStage="正在初始化模型";
+            loading=new("正在初始化模型");
     }
     public static EngineMeasurements Prepare(string kind,EngineCommand command)
     {

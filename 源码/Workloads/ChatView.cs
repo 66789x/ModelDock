@@ -19,7 +19,7 @@ namespace ModelDock;
 public sealed partial class WorkloadController
 {
     readonly List<PromptTurn> turns = new();
-    readonly string[] levels = {"none","default","low","medium","high"};
+    string[] levels=["default"];
     TextBlock chatSubtitle=null!, chatStatus=null!;
     TextBox prompt=null!;
     Button attach=null!, send=null!, reply=null!, fresh=null!, openRun=null!;
@@ -29,6 +29,8 @@ public sealed partial class WorkloadController
     string? imageUri, requestId, lastEffort, convoKey;
     bool responding, requested;
     WorkloadCaps? caps;
+    internal WorkloadCaps? Capabilities=>caps;
+    internal event Action? CapabilitiesChanged;
     RunPlan? checkedPlan;
     CancellationTokenSource? checking;
 
@@ -119,7 +121,8 @@ public sealed partial class WorkloadController
         voice=Put(actions,Mini("mic","语音",()=>_=ListenAsync()),2);
         Put(actions,Gap(Rule(true),11,10,16,10),3);
         Put(actions,Gap(Label("思考",13,Muted),0,0,10),4);
-        effort=Put(actions,new ComboBox{ItemsSource=new[]{"关闭","默认","低","中","高"},SelectedIndex=1,Height=31,FontSize=13},5);
+        effort=Put(actions,new ComboBox{ItemsSource=new[]{"默认"},SelectedIndex=0,Height=31,FontSize=13},5);
+        ToolTipService.SetShowOnDisabled(effort,true);
         System.Windows.Automation.AutomationProperties.SetName(effort,"思考强度");
         var keys=Put(actions,Gap(Label("Shift + Enter 换行",12,Muted),12,0,19),6);
         keys.HorizontalAlignment=HorizontalAlignment.Right;
@@ -196,9 +199,10 @@ public sealed partial class WorkloadController
         checking=source;
         try
         {
-            var value=await LocalCompletions.ModelCapsAsync(plan.Port,plan.Alias,source.Token);
+            var value=await LocalCompletions.ModelCapsAsync(plan,source.Token);
             if(checking!=source || value==null) return;
             caps=value;
+            CapabilitiesChanged?.Invoke();
             RefreshChat();
         }
         catch(Exception e) when (e is System.Net.Http.HttpRequestException or System.Text.Json.JsonException or OperationCanceledException or IOException)
@@ -206,21 +210,48 @@ public sealed partial class WorkloadController
         finally { if(checking==source)checking=null; }
     }
 
-    void RefreshChat()
+    void RefreshCapabilities()
     {
-        if (chat.Children.Count==0 || send==null) return;
-        if(active!=checkedPlan)
+        if(checkedPlan is { } prior&&(!last.Ready||active is not { } current||
+           current.Model!=prior.Model||current.Engine!=prior.Engine||current.Alias!=prior.Alias||current.Port!=prior.Port||
+           current.Vision!=prior.Vision||current.Effort!=prior.Effort&&ModelCapabilities.ServerEffort(prior)))
         {
             checking?.Cancel(); checking=null; caps=null; checkedPlan=null;
+            lastEffort=null;
+            CapabilitiesChanged?.Invoke();
         }
+        if(checkedPlan==null&&last.Ready&&active is { } plan&&(chat.IsLoaded||CapabilitiesChanged!=null))
+        {
+            checkedPlan=plan;
+            _=CheckCapabilitiesAsync(plan);
+        }
+    }
+
+    void BindChatEfforts(RunPlan plan)
+    {
+        string choice=lastEffort==plan.Effort&&effort.SelectedIndex>=0?levels[effort.SelectedIndex]:plan.Effort;
+        string[] options=ModelCapabilities.Efforts(plan,caps,chat:true);
+        if(!levels.SequenceEqual(options))
+        {
+            levels=options;
+            effort.ItemsSource=levels.Select(ModelCapabilities.EffortName).ToArray();
+        }
+        effort.SelectedIndex=Array.IndexOf(levels,ModelCapabilities.NormalizeEffort(plan,choice,caps,chat:true));
+        lastEffort=plan.Effort;
+        var serverLevel=ModelCapabilities.ServerEffort(plan)&&plan.Effort!="default"?
+            ModelCapabilities.EffortName(plan.Effort):ModelCapabilities.DefaultEffortName(plan,caps);
+        effort.ToolTip=levels.Length==1?"当前模型未声明可调思考档位。":
+            $"仅影响接下来的内置对话请求。选择默认时沿用服务设置（{serverLevel}）。\n"+
+            "思考和答案共用输出上限。修改强度可能导致重新处理历史对话。";
+    }
+
+    void RefreshChat()
+    {
+        RefreshCapabilities();
+        if (chat.Children.Count==0 || send==null) return;
         bool ready=active!=null && last.Ready;
         if (ready && active is { } plan)
         {
-            if(checkedPlan==null && chat.IsLoaded)
-            {
-                checkedPlan=plan;
-                _=CheckCapabilitiesAsync(plan);
-            }
             string key=plan.Model.Path + "|" + plan.Alias;
             if (convoKey!=key && chatStop==null)
             {
@@ -239,18 +270,14 @@ public sealed partial class WorkloadController
             chatSubtitle.Text=$"{plan.Alias}    /    {plan.Engine.Kind} {plan.Engine.Version}    /    {plan.ContextK}K";
             welcome.Text="向 "+plan.Alias+" 提问";
             identity.Text=plan.Model.Name.Equals(plan.Alias,StringComparison.OrdinalIgnoreCase)?$"{plan.Engine.Kind}   /   {plan.ContextK}K 上下文":plan.Model.Name;
-            if (lastEffort!=plan.Effort)
-            {
-                int idx=Array.IndexOf(levels,plan.Effort);
-                effort.SelectedIndex=idx<0?1:idx;
-                lastEffort=plan.Effort;
-            }
+            BindChatEfforts(plan);
         }
         else
         {
             chatSubtitle.Text=active==null?"未启动":last.State;
             welcome.Text=active==null?"选择模型，开始对话":"正在准备模型";
             identity.Text=active==null?"可先写好问题，再从运行页启动模型。":active.Model.Name;
+            effort.ToolTip="启动模型后显示可用的思考档位。";
         }
         liveDot.Background=ready?Accent:Muted;
         welcome.MaxWidth=540;
@@ -268,12 +295,7 @@ public sealed partial class WorkloadController
         copyChat.IsEnabled=archive.Count>0;
         send.ToolTip=busy?"停止请求并恢复草稿":!ready?"请先启动本地模型":benchStop!=null?"测速进行中":"Enter 发送";
         UpdateSend();
-        bool textOnly=caps?.Efforts is { } offered && !offered.Any(x=>x!="none");
-        if (textOnly) effort.SelectedIndex=0;
-        effort.IsEnabled=!busy && !textOnly;
-        effort.ToolTip=textOnly?"模型未声明思考档位":caps?.Efforts is { } tiers
-            ? "引擎声明的独立档位    /    "+string.Join("、",tiers)+"。其他档位可能映射到同一强度。"
-            : "实际支持的档位取决于引擎和模型模板。";
+        effort.IsEnabled=ready&&!busy&&levels.Length>1;
         UpdateInputs();
         reply.Visibility=CanAnswerNow ? Visibility.Visible : Visibility.Collapsed;
         openRun.Content=ready?"运行配置":"选择模型";
@@ -435,12 +457,15 @@ public sealed partial class WorkloadController
         if (input.Length==0 && imageUri==null && files.Count==0) { chatStatus.Text="输入消息后再发送。";prompt.Focus();return; }
         if (input.Length==0) input=files.Count==0?"请描述图片内容。":imageUri==null?"请总结附件的主要内容。":"请结合图片，总结附件的主要内容。";
         string payload=PromptFiles.Compose(files,input);
-        if ((plan.Vision=="off" || caps?.Vision==false) && (imageUri!=null || turns.Any(t=>t.ImageUri!=null)))
+        if ((plan.Vision=="off" || (last.ImagesEnabled??caps?.Vision)==false) && (imageUri!=null || turns.Any(t=>t.ImageUri!=null)))
         { chatStatus.Text="当前对话含图片，请开启图片理解或新建纯文本对话。";return; }
         if (turns.Sum(t=>(long)t.Text.Length+(t.ImageUri?.Length??0))+payload.Length+(imageUri?.Length??0)>64000000L)
         { chatStatus.Text="对话所占内存较大，请新建对话后再发送。";return; }
         var turn=new PromptTurn("user",payload,imageUri);
-        string level=levels[effort.SelectedIndex];
+        string level=effort.SelectedIndex>=0?levels[effort.SelectedIndex]:"default";
+        // Basalt's boolean true is the template default. A named positive effort
+        // overrides a server default of “none”, including the Gemma 4 switch.
+        string requestedLevel=level=="on"&&plan.Engine.Kind=="Basalt"?"high":level;
         if (turns.Count==0 && archive.Count==0) stream.Children.Clear();
         AddQuestion(input);
         var panel=AddReply(plan.Alias);
@@ -452,7 +477,10 @@ public sealed partial class WorkloadController
         using var cancel=new CancellationTokenSource();
         chatStop=cancel; requested=responding=false; requestId=null;
         liveTime.Text="本轮用时 0.0 秒";
-        requestInfo.Text=$"思考强度  ·  {effort.SelectedItem}"+(files.Count>0?$"     /     {files.Count} 个文件":"")+(imageName!=null?"     /     1 张图片":"");
+        string shownEffort=level=="default"?
+            ModelCapabilities.ServerEffort(plan)&&plan.Effort!="default"?ModelCapabilities.EffortName(plan.Effort):ModelCapabilities.DefaultEffortName(plan,caps)
+            :ModelCapabilities.EffortName(level);
+        requestInfo.Text=$"思考 {shownEffort}   /   上限 {plan.MaxTokens:N0} token"+(files.Count>0?$"   /   {files.Count} 个文件":"")+(imageName!=null?"   /   1 张图片":"");
         chatStatus.Text="停止后可继续编辑草稿和附件。"; RefreshChat();
         var clock=System.Diagnostics.Stopwatch.StartNew();
         long? firstThought=null, firstAnswer=null, thoughtTime=null;
@@ -513,7 +541,7 @@ public sealed partial class WorkloadController
         try
         {
             var history=turns.Append(turn).ToArray();
-            var stats = await Task.Run(()=> LocalCompletions.StreamAsync(plan.Port,plan.Alias,history,level,plan.MaxTokens,plan.Temperature,false,Receive,cancel.Token));
+            var stats = await Task.Run(()=> LocalCompletions.StreamAsync(plan.Port,plan.Alias,history,requestedLevel,plan.MaxTokens,plan.Temperature,false,Receive,cancel.Token));
             NotifyCompleted(plan,stats);
             cancel.Token.ThrowIfCancellationRequested();
             Flush();
@@ -522,7 +550,8 @@ public sealed partial class WorkloadController
             if (stats.FirstMs is double first) parts.Add($"首 token {first/1000:F2} 秒");
             if (stats.Generated>0 && stats.GenerateMs>0) parts.Add($"平均 {stats.Generated*1000.0/stats.GenerateMs:F1} tok/s");
             parts.Add($"耗时 {stats.ElapsedMs/1000:F2} 秒");
-            if (stats.Finish=="length") parts.Add("已达到输出上限");
+            if (stats.Finish=="length") parts.Add("触及输出或上下文上限");
+            if(level=="none"&&reason.Text.Length>0)parts.Add("已请求关闭思考，模型仍返回了思考内容");
             if (answer.Text.Length==0)
             {
                 parts.Add("仅返回思考过程，本轮未加入上下文");
@@ -541,7 +570,9 @@ public sealed partial class WorkloadController
         catch(Exception ex)
         {
             interrupted=true;Flush();
-            foot.Text=(cancel.IsCancellationRequested?"已停止    /    本轮未加入上下文":"未完成    /    "+ex.Message)+$"    ·    {clock.Elapsed.TotalSeconds:0.0} 秒";
+            var status=cancel.IsCancellationRequested?"已停止    /    本轮未加入上下文":
+                ex is OperationCanceledException?"本机服务连续 30 分钟未返回数据，已超时":"未完成    /    "+ex.Message;
+            foot.Text=status+$"    ·    {clock.Elapsed.TotalSeconds:0.0} 秒";
             chatStatus.Text="已保留草稿和附件，可修改后重新发送。";
         }
         finally

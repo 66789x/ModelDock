@@ -48,6 +48,8 @@ internal static class DefaultFolders
 }
 
 public sealed record ModelPack(string Name,string Path,string Kind,string Family="",string Variant="",string? Vision=null,string? Ple=null,string? Mtp=null,string? Tokenizer=null,long Bytes=0) {
+ public int? NativeContext {get;init;}
+ public bool? HasEmbeddedVision {get;init;}
  public override string ToString()=>Name;
 }
 // Gufo v0.43.x text families. A family match alone cannot certify a quantization.
@@ -65,14 +67,21 @@ public sealed record EngineInfo(string Kind,string Version,string Path,string Ba
  [System.Text.Json.Serialization.JsonIgnore] public bool Shared{get;init;}
  public override string ToString()=>(Kind=="Gufo"?"GUFO":Kind)+"   "+Version+(Backend==""?"":" · "+Backend);
 }
-public sealed record RunPlan(ModelPack Model,EngineInfo Engine, int Port=8080,string Alias="qwen4",int ContextK=128,int Parallel=4,string Vision="dynamic",string KV="int8", string Draft="auto",int Gpu=0,bool Fit=true,string Effort="default",int MaxTokens=4096,double Temperature=0.7,bool FollowCC=false) {
+public sealed record RunPlan(ModelPack Model,EngineInfo Engine, int Port=8080,string Alias="qwen4",int ContextK=128,int Parallel=1,string Vision="dynamic",string KV="int8", string Draft="auto",int Gpu=0,bool Fit=true,string Effort="default",int MaxTokens=32768,double Temperature=0.7,bool FollowCC=false) {
  public string Url=>"http://127.0.0.1:"+Port;
+ // Keep the original choices independent of values resolved at launch.
+ public int? LocalContextK {get;init;}
+ // null = legacy settings, 0 = automatic, positive = user-entered limit.
+ public int? OutputOverride {get;init;}
 }
 public sealed record Slot(int Id,string Stage,int Prompt,int Generated,int Limit,double? Rate=null,double? First=null,string? RequestId=null);
 // Per managed engine lifetime, cumulative. Null means unavailable. Prompt includes Cached.
 // Evaluated counts inputs actually processed. Never add it to an already inclusive Prompt.
 public sealed record UsageTotals(long? Prompt,long? Generated,long? Cached,long? Requests,bool Complete,string Source,string Scope,long? Evaluated=null);
-public sealed record Snapshot(string State,bool Ready=false,double? Speed=null,double? Previous=null,int? Running=null,int? Capacity=null,int? Queued=null,double? First=null,double? Prefill=null,Slot[]? Slots=null,double? Load=null,bool AnswerNow=false,UsageTotals? Usage=null);
+public sealed record Snapshot(string State,bool Ready=false,double? Speed=null,double? Previous=null,int? Running=null,int? Capacity=null,int? Queued=null,double? First=null,double? Prefill=null,Slot[]? Slots=null,double? Load=null,bool AnswerNow=false,UsageTotals? Usage=null){
+ public int? ReportedContext {get;init;}
+ public bool? ImagesEnabled {get;init;}
+}
 public interface IEngineHost:IDisposable {
  IReadOnlyList<EngineInfo> Discover(string root);
  int? ReadContextK(string alias,int port);

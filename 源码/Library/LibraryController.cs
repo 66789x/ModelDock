@@ -505,9 +505,9 @@ public sealed partial class LibraryController:ILibrary,IDisposable
         }
         var plan=chosen??live;
         Cell(0,"原生上下文",native.HasValue?TokenLength(native.Value):"未标明",
-            p.Files[0].Context!=null?"本地 GGUF 文件头中的 context_length":native.HasValue?"Qwen 官方配置为 1,048,576 token，当前引擎可能低于此值。":"未读取到可信上下文上限。");
+            p.Files[0].Context!=null?"本地模型文件头中的上下文长度":native.HasValue?"Qwen 官方配置为 1,048,576 token，当前引擎可能低于此值。":"未读取到可信上下文上限。");
         Cell(2,chosen!=null?"配置上下文":live!=null?"运行上下文":"配置上下文",plan==null?"未应用":plan.ContextK+"K","当前方案的上下文设置。");
-        Cell(4,"最大输出",plan==null?"未应用":TokenLength(plan.MaxTokens),"当前配置的单次回复长度上限。");
+        Cell(4,"对话输出上限",plan==null?"未应用":TokenLength(plan.MaxTokens),"内置对话单次思考与正文合计上限，还受剩余上下文限制。外部调用由客户端指定。");
         body.Children.Add(ctx);
         if(live!=null&&chosen!=null&&(live.ContextK!=chosen.ContextK||live.MaxTokens!=chosen.MaxTokens))
             body.Children.Add(Caption($"运行中   ·   上下文 {live.ContextK}K    最大输出 {TokenLength(live.MaxTokens)}",Teal));

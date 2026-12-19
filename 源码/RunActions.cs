@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -11,6 +12,60 @@ namespace ModelDock;
 public partial class Shell {
  static readonly Geometry PlayShape=Geometry.Parse("M1,0 L12,6 L1,12 Z");
  static readonly Geometry StopShape=new RectangleGeometry(new Rect(0,0,12,12),2,2);
+ WorkloadCaps? ReportedCapabilities(RunPlan plan)=>snap.Ready&&active?.Model.Path==plan.Model.Path&&
+  active.Engine==plan.Engine&&active.Port==plan.Port&&active.Alias==plan.Alias?
+  ((WorkloadController)workloads).Capabilities:null;
+ void BindCapabilities(RunPlan plan){
+  var caps=ReportedCapabilities(plan);
+  visions=ModelCapabilities.Visions(plan);
+  Vision.Set(visions.Select(ModelCapabilities.VisionName).ToArray());
+  Vision.IsEnabled=visions.Length>1;
+  Vision.Index=Array.IndexOf(visions,plan.Vision);
+  efforts=ModelCapabilities.Efforts(plan,caps);
+  Thinking.Set(efforts.Select(ModelCapabilities.EffortName).ToArray());
+  Thinking.Index=Array.IndexOf(efforts,ModelCapabilities.NormalizeEffort(plan,plan.Effort,caps));
+  RenderOptions(plan);
+ }
+ void RenderOptions(RunPlan? p){
+  OutputBudget.IsEnabled=p!=null;
+  Thinking.IsEnabled=p!=null&&efforts.Length>1;
+  if(p==null){
+   OutputBudget.Content="—";OutputBudget.ToolTip=Thinking.ToolTip=BudgetHint.ToolTip=VisionStatus.ToolTip=ThinkingStatus.ToolTip=null;
+   BudgetHint.Text=VisionStatus.Text=ThinkingStatus.Text="";
+   return;
+  }
+  bool live=snap.Ready&&active!=null;
+  bool same=live&&active!.Model.Path==p.Model.Path&&active.Engine==p.Engine&&active.Port==p.Port&&active.Alias==p.Alias;
+  var caps=ReportedCapabilities(p);
+  string source=p.FollowCC?ccK==null?$"本地回退 {p.ContextK}K":$"CC · 备用 {TokenBudget.Local(p)}K":"固定窗口";
+  string budget=$"{source}   ·   满额输出时可输入约 {TokenBudget.Size(p.ContextK*1024-p.MaxTokens)}";
+  bool warning=p.Model.NativeContext is int native&&p.ContextK*1024>native;
+  if(warning)budget=$"超过模型标注的 {TokenBudget.Size(p.Model.NativeContext!.Value)}，需引擎支持扩展";
+  if(live&&snap.ReportedContext is >0 and int actual&&(actual!=p.ContextK*1024||!same)){
+   budget=$"运行中每路 {TokenBudget.Size(actual)}   ·   计划 {p.ContextK}K";
+   warning=true;
+  }
+  OutputBudget.Content=TokenBudget.Summary(p)+"   ›";
+  OutputBudget.ToolTip=TokenBudget.Explain(p);
+  BudgetHint.Text=budget;BudgetHint.ToolTip=Context.ToolTip+"\n"+OutputBudget.ToolTip;
+  BudgetHint.Foreground=warning||p.FollowCC&&ccK==null?Red:Muted;
+  bool? vision=live?snap.ImagesEnabled??caps?.Vision:null;
+  var device=p.Vision switch{"dynamic"=>"有图时才占用 GPU 编码","gpu"=>"GPU 编码更快","cpu"=>"CPU 编码节省显存",_=>"仅文字"};
+  VisionStatus.Text=visions.Length==1&&!live?"未识别到视觉权重，仅文字":
+   live&&(!same||active!.Vision!=p.Vision)?$"当前{(vision==true?"已开":vision==false?"已关":"状态未确认")} · 重载后应用选择":
+   vision==false?"服务已确认关闭图片理解":vision==true?"服务已确认开启 · "+(p.Vision=="off"?"与配置不符":device):
+   live?"服务未报告图片状态":p.Vision=="off"?"已选择关闭 · 仅文字":"已选择开启 · "+device;
+  VisionStatus.Foreground=same&&vision.HasValue&&vision.Value!=(p.Vision!="off")?Red:Muted;
+  VisionStatus.ToolTip=Vision.ToolTip=ModelCapabilities.VisionHint(p,caps);
+  bool server=ModelCapabilities.ServerEffort(p);
+  bool pendingDefault=server&&same&&p.Effort=="default"&&active!.Effort!=p.Effort;
+  var mode=ModelCapabilities.DefaultEffortName(p,pendingDefault?null:caps);
+  string effect=server?live&&(!same||active!.Effort!=p.Effort)?"重载后生效":p.Effort=="default"?
+   caps?.DefaultEffort!=null?"服务已报告":"模型模板":"服务默认":"内置对话";
+  ThinkingStatus.Text=efforts.Length==1?"未声明可调档位":!efforts.Contains(p.Effort)?"该档不可用，按模型默认":
+   (p.Effort=="default"?(mode=="由模板决定"?mode:"默认"+mode)+" · ":"")+effect;
+  ThinkingStatus.ToolTip=Thinking.ToolTip=ModelCapabilities.EffortHint(p,pendingDefault?null:caps);
+ }
 
  void SetIdleUnload(bool enabled,int minutes){
   if(settings.IdleUnloadEnabled==enabled&&settings.IdleUnloadMinutes==minutes)return;
@@ -73,7 +128,7 @@ public partial class Shell {
    StartIcon.Data=running?StopShape:PlayShape;
    Start.SetResourceReference(StyleProperty,running?"StopAction":"Primary");
   }
-  string? secondary=!running?(error!=null&&knownGood!=null?"恢复上次配置":null):
+  string? secondary=!running?(error!=null?knownGood!=null?"恢复上次配置":null:draft!=null?"启动建议":null):
    !everReady?"查看日志":waitForIdle?"取消切换":dirty?"完成后重载":null;
   PlanAction.Visibility=secondary!=null&&!stopping?Visibility.Visible:Visibility.Collapsed;
   PlanAction.IsEnabled=Start.IsEnabled;
@@ -89,7 +144,12 @@ public partial class Shell {
    running?RunningHint():unloadNote??(draft==null?(Models.SelectedItem==null?"请选择本地模型和对应引擎。":
      detected.Count>0?"查看引擎下拉列表中的适配条件。":"请在引擎管理中安装对应版本。"):
    $"{BrandName(draft.Engine.Kind)}  ·  {draft.ContextK}K 上下文  ·  {draft.Parallel} 路并发"+
-   (draft.Engine.Kind=="llama.cpp"?$"\n总上下文预算 {draft.ContextK*draft.Parallel}K，请留意显存余量。":"")));
+   (draft.Engine.Kind=="llama.cpp"?$"\n总上下文预算 {draft.ContextK*draft.Parallel}K，请留意{(draft.Engine.Backend=="CPU"?"内存":"显存")}余量。":
+    draft.Engine.Kind=="Basalt"&&draft.Parallel>1?"\n多路共用 KV 缓存，长请求可能排队。":"")));
+  if(!running&&error==null&&unloadNote==null&&draft is {Engine.Kind:"Gufo",Draft:"auto"} && Tuning(draft) is {} tune){
+   PlanHint.Text+="\n"+(tune.Supported(draft.Engine)?tune.D2!=null?"已匹配 DFlash 2 草稿，启动时自动启用":
+    tune.Recommended=="mtp"?"自动使用 MTP，可在启动建议中获取 DFlash 2":"未匹配 DFlash 2，点启动建议查看附件":"版本未核实，沿用引擎默认设置");
+  }
   PlanHint.ToolTip=PlanHint.Text;
  }
 }

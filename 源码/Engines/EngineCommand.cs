@@ -185,6 +185,11 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
     {
         if (p.Port is <1 or >65535 || p.Parallel is <1 or >64 || p.ContextK is <2 or >1024 || p.Gpu is <0 or >63)
             throw new ArgumentOutOfRangeException(nameof(p),"端口、上下文、并发或 GPU 编号超出支持范围。");
+        if (p.MaxTokens<1 || p.MaxTokens>=p.ContextK*1024)
+            throw new ArgumentException("输出上限必须小于每路上下文，请在高级参数中选择自动分配。");
+        if(p.Effort is not ("default" or "on" or "none" or "minimal" or "low" or "medium" or "high" or "xhigh" or "max")||
+           p.Engine.Kind=="Basalt"&&p.Effort=="minimal")
+            throw new ArgumentException("该版本不支持此启动思考档位，请在运行页重新选择。");
         if (!Regex.IsMatch(p.Alias,@"\A[A-Za-z0-9._-]{1,100}\z")) throw new ArgumentException("模型 ID 仅支持字母、数字、点、短横线或下划线。");
         Require(p.Engine.Path,"引擎主程序");
         if(PackageIssue(p.Engine,p.Engine.Kind=="Strata"?Terminal(p.Engine.Path):null) is string problem)
@@ -200,7 +205,7 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
             _=GufoEngine.Arguments(p);
             return;
         }
-        if (p.Vision is not ("off" or "dynamic" or "cpu" or "gpu") || p.KV is not ("int8" or "fp16" or "q4" or "nvfp4") || p.Draft is not ("auto" or "off" or "mtp" or "dflash2"))
+        if (p.Vision is not ("off" or "dynamic" or "cpu" or "gpu") || !ModelCapabilities.CacheFormats(p).Contains(p.KV) || p.Draft is not ("auto" or "off" or "mtp" or "dflash2"))
             throw new ArgumentException("图片、缓存或推测解码选项无效。");
         var (extension,exe) = p.Engine.Kind switch {
             "Basalt"=>(".basalt","basalt.exe"),
@@ -214,7 +219,10 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
             throw new InvalidDataException("引擎可执行文件或模型包扩展名不匹配。");
         if(p.Engine.Kind=="Basalt")
         {
-            if (p.KV=="q4") throw new ArgumentException("Basalt 缓存请选择 INT8、NVFP4 或 FP16。");
+            if(p.Vision!="off"&&p.Model.HasEmbeddedVision==false)
+                throw new ArgumentException("当前 Basalt 模型未内置视觉权重，请关闭图片理解。");
+            if(p.Vision is "cpu" or "gpu")
+                Require(Path.Combine(Path.GetDirectoryName(p.Engine.Path)!,"basalt-vision.exe"),"独立视觉编码器，或改用动态 GPU");
         }
         else
         {
@@ -304,6 +312,8 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
                 ["max-context"]=p.ContextK*1024,["max-running"]=p.Parallel,
                 ["vision"]=p.Vision=="gpu"?(object)p.Gpu:p.Vision,["fit-max-tokens"]=p.Fit
             };
+            if(p.Effort!="default"&&ModelCapabilities.ServerEffort(p))
+                model["reasoning-effort"]=p.Effort=="on"?"high":p.Effort;
             if (p.Draft is "mtp" or "dflash2") model["drafter"]=p.Draft;
             if (p.Draft=="off") model["spec"]=0;
             var py=BasaltPython(exe);
@@ -332,6 +342,7 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
                 ["parallel"]=p.Parallel,["ui_vision_enabled"]=p.Vision!="off",["fit_max_tokens"]=p.Fit,
                 ["drafting"]="off",["backend"]=p.Engine.Backend.Equals("HIP",StringComparison.OrdinalIgnoreCase)?"hip":"cuda"
             };
+            if(p.Effort!="default"&&ModelCapabilities.ServerEffort(p))obj["reasoning_effort"]=p.Effort;
             if(p.Draft!="off" && File.Exists(p.Model.Mtp))
             {
                 obj["qwen4_mtp"]=p.Model.Mtp!;
@@ -367,6 +378,12 @@ internal sealed record EngineCommand(string Exe, string Cwd, string Work, string
             "--metrics","--slots","--parallel",p.Parallel.ToString(),"--ctx-size",checked(p.ContextK*1024*p.Parallel).ToString(),
             "-ctk",kv,"-ctv",kv,"-fa","on"};
         if(p.Gpu>0) flags.AddRange(["--main-gpu",p.Gpu.ToString()]);
+        if(ModelCapabilities.ServerEffort(p))
+        {
+            if(p.Effort is "none" or "on")flags.AddRange(["--reasoning",p.Effort=="on"?"on":"off"]);
+            else if(p.Effort!="default")flags.AddRange(["--reasoning-effort",p.Effort]);
+            if(p.Vision=="off")flags.Add("--no-mmproj");
+        }
         if(p.Vision!="off") flags.AddRange(["--mmproj",p.Model.Vision!]);
         if(p.Vision=="cpu") flags.Add("--no-mmproj-offload");
         return new(exe,work,work,flags.ToArray(),[lib]);

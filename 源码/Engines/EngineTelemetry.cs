@@ -19,10 +19,13 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
     };
     private readonly CancellationTokenSource dispose=new();
     private readonly EngineMeasurements meter=measurements??new(plan.Engine.Kind);
-    private sealed record LoadFrame(string Phase,double Percent);
-    private volatile LoadFrame? progress;
+    private volatile Snapshot? progress;
     private CancellationTokenSource? loadSource;
+    private Task<bool>? loadWatch;
+    private int watchAttempts;
     private bool ready, answerNow;
+    private int? contextReported;
+    private bool? imagesReported;
     private Task? streaming;
     private sealed record Frame(long Time,Snapshot Snapshot);
     private volatile Frame? latest;
@@ -42,10 +45,14 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         if(!job.Owns(owner)) throw new InvalidOperationException("端口已被其他服务占用，当前管理器不会接管该服务。");
         if(!ready)
         {
-            if(plan.Engine.Kind=="llama.cpp"&&loadSource==null)
+            // Retry only transient startup failures and only after rechecking the
+            // listener owner. Older builds without /models/sse are probed once.
+            if(plan.Engine.Kind=="llama.cpp" && watchAttempts<3 &&
+                (loadWatch==null || loadWatch is {IsCompletedSuccessfully:true, Result:true}))
             {
-                loadSource=CancellationTokenSource.CreateLinkedTokenSource(dispose.Token);
-                _=WatchLoadAsync(loadSource.Token);
+                loadSource??=CancellationTokenSource.CreateLinkedTokenSource(dispose.Token);
+                watchAttempts++;
+                loadWatch=WatchLoadAsync(loadSource.Token);
             }
             using var health=await http.GetAsync(plan.Engine.Kind=="Gufo"?"ready":"health",ct).ConfigureAwait(false);
             if (health.StatusCode==HttpStatusCode.ServiceUnavailable)
@@ -65,7 +72,8 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
                 if(Text(h,"status")!="ready") return Loading(h);
                 if(Text(h,"model")!=plan.Alias) throw new InvalidOperationException("Gufo 服务的模型 ID 与启动设置不同。");
                 using var props=JsonDocument.Parse(await Data("props",ct).ConfigureAwait(false));
-                if(Yes(Get(props.RootElement,"modalities"),"vision")!=(plan.Vision!="off"))
+                imagesReported=Yes(Get(props.RootElement,"modalities"),"vision");
+                if(imagesReported!=(plan.Vision!="off"))
                     throw new InvalidOperationException("Gufo 实际加载的视觉能力与启动设置不同，请检查 mmproj 文件。");
             }
             else if (plan.Engine.Kind=="llama.cpp")
@@ -74,6 +82,13 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
                 using var m=JsonDocument.Parse(await Data("v1/models",ct).ConfigureAwait(false));
                 if(Text(First(Get(m.RootElement,"data")),"id")!=plan.Alias)
                     throw new InvalidOperationException("当前 llama.cpp 实例的模型 ID 与启动配置不同。");
+                try
+                {
+                    using var props=JsonDocument.Parse(await Data("props",ct).ConfigureAwait(false));
+                    var vision=Get(Get(props.RootElement,"modalities"),"vision");
+                    if(vision.ValueKind is JsonValueKind.True or JsonValueKind.False)imagesReported=vision.GetBoolean();
+                }
+                catch(Exception e) when(!ct.IsCancellationRequested && e is HttpRequestException or JsonException or OperationCanceledException) { }
             }
             else
             {
@@ -81,7 +96,9 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
                 if (!Yes(h,"loaded")) return Loading(h);
                 string expected=plan.Engine.Kind=="Strata"?EngineCommand.StrataModel(plan):plan.Alias;
                 if (Text(h,"model")!=expected) throw new InvalidOperationException("当前服务的模型 ID 与启动配置不同。");
-                if(plan.Vision!="off" && !Yes(h,"images") && plan.Engine.Kind=="Basalt") log("当前服务未启用图片理解，已加载文本能力。");
+                if(Get(h,"images").ValueKind is JsonValueKind.True or JsonValueKind.False)imagesReported=Yes(h,"images");
+                if(plan.Vision!="off" && imagesReported==false) log("当前服务未启用图片理解，已加载文本能力。");
+                contextReported=Int(h,"max_context");
                 if (Int(h,"max_context") is int context && context!=plan.ContextK*1024) log($"实际上下文为 {context} tokens。");
             }
             if(plan.Engine.Kind=="Basalt")
@@ -107,13 +124,27 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         return Decode(metrics.RootElement,slots?.RootElement??default);
     }
 
-    private Snapshot Loading(JsonElement health)
+    private Snapshot Loading(JsonElement health)=>ReadLoading(health,progress??meter.Loading);
+
+    private static double? Percent(JsonElement obj)=>Num(obj,"percent") is >=0 and <=100 and double pct?pct:null;
+
+    // GUFO /ready and Basalt /health can return 503 with an actual load
+    // milestone. Localize known messages only, never display arbitrary server text.
+    internal static Snapshot ReadLoading(JsonElement health,Snapshot fallback)
     {
-        var reported=Num(health,"percent")??Num(Get(health,"load"),"percent");
+        var reported=Percent(health)??Percent(Get(health,"load"));
         if(reported==null&&Num(health,"progress") is >=0 and <=1 and double ratio)reported=ratio*100;
-        if(reported is >=0 and <=100)return new(meter.LoadingStage,Load:reported);
-        if(progress is { } frame)return new(frame.Phase,Load:frame.Percent);
-        return new(meter.LoadingStage);
+        var phase=Text(health,"message") switch
+        {
+            "Opening model"=>"打开模型文件",
+            "Loading weights" or "loading the model's weights"=>"载入模型权重",
+            "Preparing sessions and cache"=>"准备会话与缓存",
+            "loading the n-gram table"=>"载入 n-gram 表",
+            "waking the model"=>"唤醒模型",
+            _=>null
+        };
+        if(phase!=null)return new(phase,Load:reported);
+        return reported==null?fallback:new(fallback.State,Load:reported);
     }
 
     // Standalone llama-server b13171 serves /models/sse before /health becomes ready.
@@ -125,29 +156,46 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         if(Text(data,"status")!="loading")return null;
         var stage=Get(data,"progress");
         if(Num(stage,"value") is not double done||done<0||done>1)return null;
-        string name=Text(stage,"current") switch
+        string? current=Text(stage,"current");
+        string name=current switch
         {
             "text_model"=>"加载主模型","mmproj" or "mmproj_model"=>"加载视觉组件",
             "spec_model" or "draft_model"=>"加载推测模型",_=>"加载中"
         };
+        // llama.cpp resets the fraction for every component in the ordered list.
+        var stages=Get(stage,"stages");
+        if(current!=null&&stages.ValueKind==JsonValueKind.Array&&stages.GetArrayLength() is >1 and <=16)
+        {
+            for(int i=0;i<stages.GetArrayLength();i++)
+                if(stages[i].ValueKind==JsonValueKind.String&&stages[i].ValueEquals(current))
+                { name+=$" · {i+1}/{stages.GetArrayLength()}";break; }
+        }
         return (name,done*100);
     }
-    private async Task WatchLoadAsync(CancellationToken token)
+    private async Task<bool> WatchLoadAsync(CancellationToken token)
     {
         try
         {
             using var response=await http.GetAsync("models/sse",HttpCompletionOption.ResponseHeadersRead,token).ConfigureAwait(false);
-            if(!response.IsSuccessStatusCode)return;
+            if(!response.IsSuccessStatusCode)return response.StatusCode==HttpStatusCode.ServiceUnavailable;
             using var reader=new StreamReader(await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false));
             while(await reader.ReadLineAsync(token).ConfigureAwait(false) is string line)
             {
                 if(!line.StartsWith("data:",StringComparison.Ordinal))continue;
-                using var doc=JsonDocument.Parse(line.AsMemory(5));
-                if(ReadStage(doc.RootElement,plan.Alias) is { } next)progress=new(next.Phase,next.Percent);
+                try
+                {
+                    using var doc=JsonDocument.Parse(line.AsMemory(5));
+                    var root=doc.RootElement;
+                    if(Text(root,"event")!="status_change"||Text(root,"model")!=plan.Alias)continue;
+                    progress=ReadStage(root,plan.Alias) is { } next?new(next.Phase,Load:next.Percent):null;
+                }
+                catch(JsonException){ /* Ignore one malformed event without losing the next stage. */ }
             }
         }
-        catch(Exception e) when(e is IOException or HttpRequestException or JsonException or OperationCanceledException or ObjectDisposedException)
-        { /* Optional endpoint, older builds only report readiness. */ }
+        catch(Exception e) when(e is IOException or HttpRequestException or OperationCanceledException or ObjectDisposedException)
+        { /* A transient interruption may recover on the next owned poll. */ }
+        finally{progress=null;}
+        return !token.IsCancellationRequested;
     }
 
     // Keep only the latest SSE frame. Demand polling over /metrics remains available
@@ -238,7 +286,8 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         string label=state switch {"idle" when running>0=>"正在处理","idle" when running==null=>"监控暂不可用",
             "idle"=>"已就绪","generating"=>"正在生成","reading"=>"读取输入","loading"=>"加载中","unloaded"=>"已卸载","asleep"=>"休眠中",_=>"运行中"};
         return new(label,state is not ("loading" or "unloaded" or "starting"),speed,Num(prior,"decode_tok_s"),running,capacity,
-            queue,first,inputSpeed,slots.ToArray(),Num(Get(live,"load"),"percent"),answerNow,meter.FromJson(root));
+            queue,first,inputSpeed,slots.ToArray(),state=="loading"?Percent(Get(live,"load")):null,answerNow,meter.FromJson(root))
+            {ReportedContext=Int(Get(root,"engine"),"max_context")??contextReported,ImagesEnabled=imagesReported};
     }
 
     readonly Dictionary<int,Queue<(long Time,int TaskId,int Count)>> windows=new();
@@ -317,7 +366,8 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         int? running=Math.Max(processing??0,slots.Count);
         if(!known && running==0)running=null;
         var label=running==null?"监控暂不可用":running==0?"已就绪":slots.TrueForAll(s=>s.Generated==0)?"读取输入":"生成中 · 估算";
-        return new(label,true,speed,lastRate,running,rows.GetArrayLength(),queue,Prefill:lastPrompt,Slots:slots.ToArray(),Usage:EngineMeasurements.Prometheus(plan.Engine.Kind,metrics));
+        return new(label,true,speed,lastRate,running,rows.GetArrayLength(),queue,Prefill:lastPrompt,Slots:slots.ToArray(),Usage:EngineMeasurements.Prometheus(plan.Engine.Kind,metrics))
+            {ReportedContext=Int(First(rows),"n_ctx"),ImagesEnabled=imagesReported};
     }
 
     public void Dispose()

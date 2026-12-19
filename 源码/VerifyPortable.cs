@@ -55,11 +55,22 @@ public partial class Shell
         Check(string.Equals((string)shortcut.TargetPath,exe,StringComparison.OrdinalIgnoreCase)&&
             string.Equals((string)shortcut.WorkingDirectory,Store.Root,StringComparison.OrdinalIgnoreCase),
             "desktop shortcut points to this copy");
-        File.Move(link,link+".removed");
-        Check(!PortableSetup.CreateShortcut(settings,desktop,exe)&&!File.Exists(link),"respect manually removed link");
-        File.Move(link+".removed",link);
-        Check(PortableSetup.CreateShortcut(settings,desktop,Environment.ProcessPath!)&&File.Exists(Path.Combine(desktop,"ModelDock (2).lnk"))
+        File.Delete(link);
+        Check(PortableSetup.CreateShortcut(settings,desktop,exe)&&File.Exists(link)
+            &&!PortableSetup.CreateShortcut(settings,desktop,exe),"restore missing desktop link even when the location was recorded");
+        var second=Path.Combine(desktop,"ModelDock (2).lnk");
+        var other=new Settings();
+        Check(PortableSetup.CreateShortcut(other,desktop,Environment.ProcessPath!)&&File.Exists(second)
             &&string.Equals((string)shell.CreateShortcut(link).TargetPath,exe,StringComparison.OrdinalIgnoreCase),"keep unrelated existing shortcut");
+        File.Move(link,link+".removed");
+        Check(!PortableSetup.CreateShortcut(other,desktop,Environment.ProcessPath!)&&!File.Exists(link)
+            &&Directory.GetFiles(desktop,"*.lnk").Length==1,"reuse numbered shortcut after an earlier name becomes available");
+        File.Move(link+".removed",link);
+        dynamic special=shell.CreateShortcut(link);
+        special.Arguments="--library";special.Save();
+        Check(PortableSetup.CreateShortcut(settings,desktop,exe)&&File.Exists(Path.Combine(desktop,"ModelDock (3).lnk"))
+            &&!PortableSetup.CreateShortcut(settings,desktop,exe)&&(string)shell.CreateShortcut(link).Arguments=="--library"
+            &&Directory.GetFiles(desktop,"*.lnk").Length==3,"keep a custom launcher with arguments and avoid duplicate links");
 
         string Put(string relative,bool executable=false)
         {
@@ -103,8 +114,88 @@ public partial class Shell
         Models.SelectedIndex=0;
         Check(draft?.Engine.Path==llama&&draft.ContextK==128&&Profiles.SelectedIndex==0&&StartText.Text=="开始运行",
             "select model and 128K default");
+        VerifyCcSwitch.Check();
+        Check(true,"CC Switch read-only exact match, units, decimal windows, duplicate and invalid entries");
+        VerifyCapabilities.Check(Store.Root,exe,Check);
+        await VerifyBudgets(draft!,Check,shot);
+        VerifyProgress.Check();
+        Check(true,"engine loading progress and stage handling");
+        await VerifySpeedChart(Check,shot);
+        await VerifyLoadingLayout(draft!,Check,shot);
         CheckContextProfiles(draft!);
         Check(draft?.ContextK==128,"128K / 256K preserve other fields and user profiles");
+        async Task ProfileActionsCheck(RunPlan original)
+        {
+            void Press(Button button)
+            {
+                if(!button.IsEnabled||!button.IsVisible)throw new Exception("Unavailable button "+button.Name);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Page.UpdateLayout();
+            }
+            Page.UpdateLayout();
+            Check(!DeletePreset.IsVisible&&!UpdatePreset.IsVisible&&ProfileActionLabel.Text=="添加",
+                "built-in profiles cannot be deleted or overwritten");
+            Press(Star);
+            var name=settings.Selected!;
+            Check(DeletePreset.IsVisible&&ProfileActionLabel.Text=="修改","selected personal plan exposes modify and delete");
+            Press(RenamePreset);
+            Check(ProfileNameBox.Text==name&&SaveProfileEdit.IsVisible&&!DeletePreset.IsVisible,"inline editor pre-fills current name");
+            ProfileNameBox.Text="取消的名称";
+            Context.SelectedIndex=Array.IndexOf(kChoices,256)+1;
+            Press(CancelProfileEdit);
+            Check(draft==original&&settings.Selected==name&&settings.Profiles.Count==1&&!settings.Profiles.ContainsKey("取消的名称"),
+                "cancel restores name and draft without replacing saved parameters");
+            Press(RenamePreset);
+            ProfileNameBox.Text="常用推理";
+            Context.SelectedIndex=Array.IndexOf(kChoices,256)+1;
+            DismissNotice();
+            await shot(Frame,"方案-修改");
+            Press(SaveProfileEdit);
+            var saved=Store.Load();
+            Check(saved.Profiles.Count==1&&saved.Selected=="常用推理"&&saved.Favorites.SetEquals(["常用推理"])&&
+                saved.Profiles["常用推理"]==original with{ContextK=256,MaxTokens=65536},"inline rename and edit persist, keeping favorite");
+            Context.SelectedIndex=Array.IndexOf(kChoices,128)+1;
+            Check(UpdatePreset.IsVisible&&settings.Selected==null&&ProfileTarget=="常用推理"&&
+                settings.Profiles["常用推理"].ContextK==256,"direct context edit keeps the original target without silently saving");
+            SetPlan(draft! with{OutputOverride=7777},ProfileTarget,editing:true);
+            DismissNotice();
+            await shot(Frame,"方案-保存修改");
+            Press(UpdatePreset);
+            saved=Store.Load();
+            Check(saved.Profiles.Count==1&&saved.Profiles["常用推理"]==original with{MaxTokens=7777,OutputOverride=7777}&&
+                saved.Selected=="常用推理"&&!UpdatePreset.IsVisible,"one click saves basic and advanced changes under the same name");
+            var beforeDelete=draft;
+            Press(DeletePreset);
+            saved=Store.Load();
+            Check(saved.Selected==null&&saved.Favorites.Count==0&&saved.Profiles.Count==0&&draft==beforeDelete&&
+                !DeletePreset.IsVisible&&UndoDelete.IsVisible&&UndoDelete.IsHitTestVisible&&File.Exists(original.Model.Path),
+                "red cross immediately removes only the saved profile and its favorite");
+            await shot(Frame,"方案-撤销");
+            Check(Profiles.SelectedIndex==0&&Profiles.SelectionBoxItem as string=="默认方案 · 128K",
+                "deleted profile falls back to a visible matching context preset");
+            Press(UndoDelete);
+            saved=Store.Load();
+            Check(saved.Selected=="常用推理"&&saved.Favorites.Contains("常用推理")&&saved.Profiles["常用推理"]==beforeDelete&&
+                !UndoDelete.IsVisible,"undo restores parameters, selection and favorite");
+            Edit(p=>p with{MaxTokens=8888,OutputOverride=8888});
+            Press(DeletePreset);
+            Profiles.SelectedIndex=1;
+            Press(UndoDelete);
+            Check(ProfileTarget==null&&draft?.ContextK==256&&settings.Profiles["常用推理"]==beforeDelete,
+                "undo restores saved values without disturbing a newly selected built-in");
+            UseProfile("常用推理");
+            settings.Profiles["已存在"]=original;
+            Press(RenamePreset);
+            ProfileNameBox.Text="已存在";
+            Press(SaveProfileEdit);
+            Check(ProfileNameBox.IsVisible&&settings.Profiles["已存在"]==original&&settings.Profiles["常用推理"]==beforeDelete,
+                "duplicate rename does not overwrite another plan");
+            Press(CancelProfileEdit);
+            Press(DeletePreset);DismissNotice();
+            Check(!Toast.IsHitTestVisible&&!UndoDelete.IsVisible&&deletedProfile==null,"dismissed toast cannot undo later changes");
+            settings.Profiles.Remove("已存在");SetPlan(original,null);
+        }
+        await ProfileActionsCheck(draft!);
         Profiles.SelectedIndex=1;
         var gufo=Put(@"engines\Gufo\v0.43.0\gufo.exe",true);
         await Refresh();
@@ -127,6 +218,16 @@ public partial class Shell
             &&active==null,"simulation: GUFO selectable for compatible GGUF + Strix Halo, start action ready");
         Profiles.SelectedIndex=1;
         var chosen=draft!;
+        var temporary="引擎切换验收";
+        settings.Profiles[temporary]=chosen;SetPlan(chosen,temporary);
+        BeginProfileEdit();
+        Engines.SelectedItem=Engines.Items.Cast<ComboBoxItem>().Single(i=>i.Tag is EngineInfo {Kind:"llama.cpp"});
+        Check(ProfileTarget==temporary&&editSnapshot==chosen&&draft?.Engine.Path==llama,
+            "explicit profile editing keeps the target when switching engines");
+        CancelProfileChanges();
+        Check(draft==chosen&&((ComboBoxItem)Engines.SelectedItem).Tag is EngineInfo {Kind:"Gufo"}&&settings.Profiles[temporary]==chosen,
+            "cancel restores both the selected engine and the original plan");
+        settings.Profiles.Remove(temporary);SetPlan(chosen,null);
         var actual=info;
         var memory=new Hardware.Info("AMD Radeon 8060S Graphics","模拟","Ryzen AI MAX+ 395",48,6,48,13,40,0,true,null,null,null,null,64,96,24,2);
         Check(memory.SeparateVram==48&&(memory with{Vram=0}).SeparateVram==0&&(memory with{InstalledRam=48}).SeparateVram==0,
@@ -137,6 +238,7 @@ public partial class Shell
         Check(InstalledRamLabel.Text.Contains("96")&&VramLabel.Text.Contains("48")&&RamLabel.Text.Contains("48"),
             "simulation: installed 96, OS 48, reserved GPU 48");
         await shot(Frame,"GUFO-常用方案");
+        await VerifyTuning(chosen,memory,Check,shot);
         info=memory;UpdateDeviceMeters(memory);Navigate(5);Page.UpdateLayout();
         Check(All<TextBlock>(Page).Any(t=>t.Text.Contains("物理安装  96 GiB"))&&All<TextBlock>(Page).Any(t=>t.Text=="2 GiB  /  24 GiB"),
             "hardware page separates dynamic shared quota from reserved memory");

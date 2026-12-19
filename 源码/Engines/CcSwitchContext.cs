@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -19,8 +18,8 @@ internal static class CcSwitchContext
     [DllImport(Lib)] static extern int sqlite3_finalize(nint stmt);
     [DllImport(Lib)] static extern int sqlite3_close(nint db);
 
-    // CC Switch writes limit.context over contextWindow when exporting to DSH.
-    // Return only a numeric context. A second match, even with no value, is ambiguous.
+    // CC Switch exports a non-null limit.context as DSH contextWindow.
+    // Return only that integer. Even a second match with no limit is ambiguous.
     const string Query = """
         WITH sources AS (
             SELECT CASE WHEN json_valid(settings_config) THEN settings_config ELSE '{}' END AS cfg
@@ -30,7 +29,7 @@ internal static class CcSwitchContext
                             json_extract(cfg, ?1 || '.contextWindow')) AS tokens
             FROM sources
             WHERE json_type(cfg, ?1) = 'object'
-              AND trim(coalesce(nullif(json_extract(cfg, '$.options.baseURL'), ''),
+              AND trim(coalesce(nullif(trim(json_extract(cfg, '$.options.baseURL')), ''),
                                 json_extract(cfg, '$.baseURL'))) COLLATE NOCASE
                   IN (?2, ?3, ?2 || '/', ?3 || '/')
             LIMIT 2
@@ -58,17 +57,20 @@ internal static class CcSwitchContext
 
             const string failed = "读取 CC Switch 失败，数据库可能繁忙，请稍后重试。";
             int result = sqlite3_step(stmt);
-            if (result == Done) return (null, $"CC Switch 中未找到匹配本机端口 {port} 和模型 ID 的 DeepSeek Harness 配置。");
+            if (result == Done) return (null, $"CC Switch 的 DeepSeek Harness 中，没有同时匹配本机 {port}/v1 和模型 ID 的配置。");
             if (result != Row) return (null, failed);
             long tokens = sqlite3_column_int64(stmt, 0);
             result = sqlite3_step(stmt);
             if (result == Row) return (null, "CC Switch 中有多条匹配的 DeepSeek Harness 配置，无法确定上下文。");
             if (result != Done) return (null, failed);
-            if (tokens <= 0) return (null, "CC Switch 中未填写有效的上下文长度。");
-            if (tokens > int.MaxValue || tokens % 1024 != 0 || tokens < 2048 || tokens > 1024*1024)
-                return (null, $"CC Switch 中的 {tokens} tokens 不在启动器支持的上下文档位内。");
+            if (tokens <= 0) return (null, "CC Switch 中的上下文为空或无效，请填写正整数。");
+            if (tokens < 2048 || tokens > 1024*1024)
+                return (null, $"CC Switch 中的 {tokens} 个 token 超出支持范围（2K 到 1024K）。");
+            // RunPlan and engine CLI builders operate in whole 1024-token blocks.
+            // A decimal window such as 200000 must never be rounded up to 196K.
             int k = (int)(tokens / 1024);
-            return (k, $"CC Switch 中的 DeepSeek Harness 上下文为 {k}K。");
+            string size=tokens%1024==0 ? $"即 {k}K" : $"向下取整为 {k}K（{k*1024} 个 token）";
+            return (k, $"CC Switch 的 DeepSeek Harness 上下文为 {tokens} 个 token，{size}。");
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {

@@ -49,7 +49,7 @@ internal sealed record BenchRecord(string Title, string Device, DateTimeOffset C
             item.Plan.Model.Name is not {Length: >0 and <=512} || item.Plan.Alias is not { Length: >0 and <=256 } ||
             item.Plan.KV is not {Length: >0 and <=64} || item.Plan.Draft is not {Length: >0 and <=64} ||
             item.Plan.Vision is not ("off" or "dynamic" or "gpu" or "cpu") ||
-            item.Plan.Effort is not ("none" or "default" or "low" or "medium" or "high") ||
+            item.Plan.Effort is not ("none" or "default" or "on" or "minimal" or "low" or "medium" or "high" or "xhigh" or "max") ||
             item.Plan.Gpu is <0 or >64 || item.Plan.Temperature is <0 or >10 || item.Plan.MaxTokens is <1 or >10000000 ||
             item.Plan.Parallel is < 1 or > 64 || item.Plan.ContextK is < 1 or > 8192 ||
             item.Samples.Any(x => x?.Stats == null || x.Stats.Generated is <1 or >10000000 ||

@@ -10,35 +10,35 @@
 </p>
 
 <p align="center">
-  <img alt="版本 1.6.0" src="https://img.shields.io/badge/ModelDock-1.6.0-087767">
+  <img alt="版本 1.6.4" src="https://img.shields.io/badge/ModelDock-1.6.4-087767">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2563A6">
   <img alt=".NET 10 · WPF" src="https://img.shields.io/badge/.NET_10-WPF-6851A3">
 </p>
 
 <p align="center">
-  <a href="https://github.com/66789x/ModelDock/releases/download/v1.6.0/ModelDock-1.6.0-win-x64.zip"><img src="docs/images/download-windows.svg" width="308" alt="下载 Windows x64 完整包"></a><br>
-  <sub>v1.6.0　·　73.1 MiB　·　解压即用，自带 .NET 运行时</sub>
+  <a href="https://github.com/66789x/ModelDock/releases/download/v1.6.4/ModelDock-1.6.4-win-x64.zip"><img src="docs/images/download-windows.svg" width="308" alt="下载 Windows x64 完整包"></a><br>
+  <sub>v1.6.4　·　解压即用，自带 .NET 运行时</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/66789x/ModelDock/releases/tag/v1.6.0">版本介绍与升级包</a> ・
+  <a href="https://github.com/66789x/ModelDock/releases/tag/v1.6.4">版本介绍与升级包</a> ・
   <a href="#快速开始">快速开始</a> ・
   <a href="#引擎与模型">引擎与模型</a> ・
   <a href="使用说明.md">使用手册</a> ・
   <a href="docs/development.md">构建与测试</a>
 </p>
 
-![运行模型页，展示最近 60 秒的生成速度、各路请求进度和运行配置](docs/images/dashboard.png)
+![运行模型页，展示近 24 小时的生成速度、各路请求进度和运行配置](docs/images/dashboard.png)
 
-<p align="center"><sub>截图来自 ModelDock 1.6.0。对话、硬件读数、速度和用量均为演示数据，实际性能取决于设备、模型与引擎。</sub></p>
+<p align="center"><sub>运行页来自 1.6.4，其余配图为 1.6.0 示例。对话、硬件读数、速度和用量均为演示数据，实际性能取决于设备、模型与引擎。</sub></p>
 
 ## 快速开始
 
-**源码版 1.6.1**　默认使用程序旁的 `models` 和 `engines`，首次运行自动检查目录并创建桌面快捷方式。扫描位置可以直接添加和移除。运行页提供 128K 与 256K 两个内置方案。下方下载链接仍指向已公开的 1.6.0，构建新版请参阅[构建与测试](docs/development.md)。
+**1.6.4**　运行页直接显示每路上下文和对话输出上限。128K 自动配 32K，256K 自动配 64K，可以手动调整。跟随 CC Switch 时保留本地备用长度。图片理解和思考强度会按模型与引擎显示可用选项。绿色版启动时自动补建桌面快捷方式。
 
-**首次使用**　[下载 Windows x64 完整包](https://github.com/66789x/ModelDock/releases/download/v1.6.0/ModelDock-1.6.0-win-x64.zip)，全部解压到可写目录。保留 `ModelDock.exe` 和同级的 `程序` 文件夹，双击 `ModelDock.exe` 启动。
+**首次使用**　[下载 Windows x64 完整包](https://github.com/66789x/ModelDock/releases/download/v1.6.4/ModelDock-1.6.4-win-x64.zip)，全部解压到可写目录。保留 `ModelDock.exe` 和同级的 `程序` 文件夹，双击 `ModelDock.exe` 启动。
 
-**已有便携版**　先从托盘菜单选择「直接退出」，备份 `数据` 文件夹，再按 [升级说明](https://github.com/66789x/ModelDock/releases/tag/v1.6.0) 覆盖程序文件。
+**已有便携版**　先从托盘菜单选择「直接退出」，备份 `数据` 文件夹，下载 [升级包](https://github.com/66789x/ModelDock/releases/download/v1.6.4/ModelDock-1.6.4-win-x64-update.zip)，再按 [升级说明](https://github.com/66789x/ModelDock/releases/tag/v1.6.4) 覆盖程序文件。
 
 > 完整包自带 .NET 运行时。模型权重、推理引擎和显卡驱动需要另外准备。GitHub 自动生成的 Source code 压缩包供开发者使用。
 
@@ -97,17 +97,17 @@ pwsh -NoProfile -File .\源码\构建.ps1 -Publish -WithRuntime
 | [Strata](https://github.com/Niko1221/Strata) | Qwen4-35B-A3B q4-lite 专用包 | 确认分词器和配套文件齐全，首次准备缓存需要额外磁盘空间。 |
 | [GUFO](https://github.com/gufo-org/gufo) | 支持的 GGUF 模型 | 适用于兼容的 AMD Strix Halo 设备，需同时核对模型系列和量化格式。 |
 
-首次运行 GGUF 可以从 **单路并发、8K 上下文** 开始。先确认能稳定回答，再逐步增加并发或上下文。可以在「硬件监控」查看启动建议。
+长任务建议从 **单路 128K 或 256K** 开始，并核对模型原生长度与内存余量。输出上限含思考和正文，外部 Agent 的请求上限由客户端配置。详见[运行方案](使用说明.md#运行方案)。
 
 ## 数据与隐私
 
-模型服务仅监听本机回环地址。聊天正文保留在当前会话内存中，用量报表保存模型名称、引擎和计数。在线搜索、下载、检查更新会访问相应服务。可选的云端语音转写会在确认后上传本次录音。
+模型服务仅监听本机回环地址。聊天正文保留在当前会话内存中，用量报表保存模型名称、引擎和计数。速度曲线在本机单独记录采样时间、速度和均速标记，按小时滚动保留约 26 小时。在线搜索、下载、检查更新会访问相应服务。可选的云端语音转写会在确认后上传本次录音。
 
 提交问题前，请检查日志、截图和导出的测速记录，移除个人路径、密钥及私有仓库信息。模型和引擎的使用条件请参阅各自的许可。
 
 ## 开源许可
 
-本项目的原创代码与文档（含 1.6.0 版）采用 [零条款 BSD 许可（0BSD）](LICENSE)。任何人都可以免费或收费使用、复制、修改和分发，包括商用和闭源集成，无需署名。软件按原样提供，不附带担保。
+本项目的原创代码与文档采用 [零条款 BSD 许可（0BSD）](LICENSE)。任何人都可以免费或收费使用、复制、修改和分发，包括商用和闭源集成，无需署名。软件按原样提供，不附带担保。
 
 便携包内的 .NET 运行时及其他第三方组件遵循各自的许可。相关声明见 `程序\运行时` 目录。
 

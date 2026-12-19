@@ -12,8 +12,16 @@ internal sealed record StartAdvice(RunPlan? Candidate,string Label,string Reason
 internal static class StartupAdvisor
 {
     private const double GiB=1073741824d;
-    internal static string VisionName(string mode)=>mode switch{"cpu"=>"CPU","gpu"=>"GPU","dynamic"=>"动态",_=>"关闭"};
+    internal static string VisionName(string mode)=>ModelCapabilities.VisionName(mode);
     internal static string CacheName(string mode)=>mode=="auto"?"自动":mode.ToUpperInvariant();
+    internal static string DecodeName(string mode)=>mode switch{"dflash2"=>"DFlash 2","mtp"=>"MTP","off"=>"关闭",_=>"自动"};
+    internal static bool BasaltReference(RunPlan p)=>p.Engine.Kind=="Basalt"&&
+        p.Model.Family.Equals("Qwen4-35B-A3B",StringComparison.OrdinalIgnoreCase)&&
+        p.Model.Variant.Contains("NVFP4",StringComparison.OrdinalIgnoreCase);
+    internal static bool PreferNvfp4(RunPlan p,Hardware.Info? info)=>BasaltReference(p)&&info!=null&&
+        (info.Gpu.Contains("5090 Laptop",StringComparison.OrdinalIgnoreCase)&&
+         p.Engine.Version.TrimStart('v','V') is "0.7.2" or "0.7.3" ||
+         p.Engine.Version.TrimStart('v','V')=="0.8.0"&&info.Vram is >0 and <=16.5&&p.ContextK>=256);
     internal static bool PreferBasalt(Hardware.Info? device)=>
         device is {Shared:false} && device.Gpu.Contains("NVIDIA",StringComparison.OrdinalIgnoreCase)
         && Regex.IsMatch(device.Gpu,@"(?i)(?:\bRTX\s*50\d{2}|\bBlackwell\b)")
@@ -23,7 +31,7 @@ internal static class StartupAdvisor
         p.Engine.Kind==old.Engine.Kind&&p.Engine.Version==old.Engine.Version&&p.Engine.Backend==old.Engine.Backend&&
         p.Engine.Path.Equals(old.Engine.Path,StringComparison.OrdinalIgnoreCase)&&p.Gpu==old.Gpu;
 
-    internal static StartAdvice Evaluate(Hardware.Info? info,RunPlan p,RunPlan? known,RunPlan? active,string? gufoIssue=null)
+    internal static StartAdvice Evaluate(Hardware.Info? info,RunPlan p,RunPlan? known,RunPlan? active,string? gufoIssue=null,GufoTuning? tuning=null)
     {
         StartAdvice Block(string reason,bool change=false)=>new(null,change?"后端不匹配":"暂不推荐",reason,true,change);
         if(!EngineHost.Compatible(p.Model,p.Engine))return Block("当前模型格式与引擎不匹配。",true);
@@ -62,25 +70,35 @@ internal static class StartupAdvisor
         if(!live&&(ram<2||commit<1||discrete&&graphics<1))
             return Block("当前可用资源过低，请先释放内存或显存，再刷新建议。");
 
-        if(proven&&(live||!constrained))
+        if(proven&&(live||!constrained)&&known!.ContextK==p.ContextK&&p.ContextK>=128&&known.Parallel==1)
         {
             var good=known!;
-            var restored=p with{Parallel=good.Parallel,ContextK=good.ContextK,Vision=good.Vision,KV=good.KV,
-                Draft=good.Draft,Fit=good.Fit,Effort=good.Effort,MaxTokens=good.MaxTokens,FollowCC=false};
-            return new(restored,"已验证",live?"沿用本次已加载的配置，当前余量已扣除其占用。":"同一模型包、引擎版本与 GPU 上次成功加载的配置。",false);
+            var restored=p with{Parallel=good.Parallel,KV=good.KV,Draft=good.Draft,Fit=basalt||p.Engine.Kind=="Strata"};
+            return new(restored,"沿用已加载参数","同一模型、引擎和设备已加载过该长度。沿用单路、缓存和推测解码设置，保留当前图片与思考选择。",false);
         }
-        int context=basalt&&!constrained&&margin>=8&&graphics>=8?32:8;
-        // Gufo automatically discovers a colocated projector. Its validated CLI owns that choice.
-        string vision=gufo&&p.Model.Vision!=null?"dynamic":"off";
-        var start=p with{Parallel=1,ContextK=context,FollowCC=false,Vision=vision,KV=gufo?"auto":"int8",
-            Fit=basalt,Draft="off",Effort="default",MaxTokens=Math.Clamp(p.MaxTokens,1,context*512)};
-        string reason=discrete&&graphics==null?"显存余量未上报，无法判断能否装入。建议先单路测试。":
-            constrained?"余量偏紧，整包可能无法常驻。先释放其他负载，再用单路短上下文测试。":
-            reserved>0?$"按系统可用内存和预留显存余量估算，预留显存可用预算 {reserved:N1} GiB。动态共享只计一次。":
-            shared?"共享显存只计一次，按系统可用内存和提交余量从单路起步。":
-            cpu?"CPU 后端仅使用系统内存预算，从单路短上下文起步。":
-            context==32?"可用余量较宽，先用单路 32K，再按实测增加并发。":"为缓存和运行时预留空间，先用单路 8K。";
-        return new(start,constrained?"谨慎试用":"保守起点",reason,constrained);
+        bool testedGufo=gufo&&tuning?.Supported(p.Engine)==true;
+        bool strataMtp=p.Engine.Kind=="Strata"&&p.Model.Mtp!=null&&
+            p.Model.Family.Equals("Qwen4-35B-A3B",StringComparison.OrdinalIgnoreCase);
+        bool measured=testedGufo||BasaltReference(p)||strataMtp;
+        // Do not use short benchmark lengths as production defaults. A user's
+        // CC source is authoritative, even when it requests a smaller window.
+        int context=p.FollowCC?p.ContextK:TokenBudget.NativeDefault(p.Model,Math.Max(128,p.ContextK));
+        string decode=constrained?"off":testedGufo?tuning!.Recommended:
+            basalt||p.Engine.Kind=="Strata"&&p.Model.Mtp!=null||gufo?"auto":"off";
+        var vision=ModelCapabilities.NormalizeVision(p,p.Vision);
+        if(vision=="gpu"&&constrained&&ModelCapabilities.Visions(p).Contains("cpu"))vision="cpu";
+        var start=TokenBudget.Resolve(p with{Parallel=1,ContextK=context,Vision=vision,
+            KV=PreferNvfp4(p,info)?"nvfp4":ModelCapabilities.CacheFormats(p)[0],
+            Fit=basalt||p.Engine.Kind=="Strata",Draft=decode},context);
+        bool overflow=p.Model.NativeContext is int native&&context*1024>native;
+        string reason=overflow?"CC 长度超过模型标注范围，需引擎支持扩展上下文。":
+            discrete&&graphics==null?"设备未上报可用显存，无法确认能否装入。":
+            constrained?"可用资源紧张，建议释放其他负载或换更小的权重。长输入仍可能超出可用内存。":
+            shared?"共享显存只计一次，单路给长历史和工具调用留出余量。":
+            cpu?"使用系统内存，建议单路处理长任务。":"单路优先保障长任务。多路并发会增加缓存占用。";
+        reason+=(p.FollowCC?" 跟随 CC Switch。":context<128?" 模型标注的原生长度低于 128K。":"")+
+            $" 内置输出上限 {TokenBudget.Size(start.MaxTokens)}（含思考）。";
+        return new(start,constrained||overflow?"请留意容量":measured?"参考引擎配置":"长任务建议",reason,constrained||overflow);
     }
 
     // Validate the current on-disk package again when applying the suggestion. No tensor reads.

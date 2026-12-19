@@ -11,6 +11,7 @@ namespace ModelDock;
 public sealed class EngineHost : IEngineHost
 {
     public event Action<string>? Log;
+    internal string? GufoDraft {get;private set;}
     private readonly SemaphoreSlim lifecycle = new(1,1);
     private readonly object sync = new();
     private EngineJob? job;
@@ -51,6 +52,11 @@ public sealed class EngineHost : IEngineHost
             try
             {
                 created.Start(spec);
+                int option=plan.Engine.Kind=="Gufo"?Array.IndexOf(spec.Args,"--speculative"):-1;
+                if(option>=0 && option+1<spec.Args.Length){
+                    GufoDraft=spec.Args[option+1];
+                    Write($"GUFO 推测解码启动参数：{GufoDraft}。");
+                }
                 var polling = new EngineTelemetry(plan,created,Write,measurements);
                 lock(sync)
                 {
@@ -112,6 +118,7 @@ public sealed class EngineHost : IEngineHost
 
     private void Cleanup()
     {
+        GufoDraft=null;
         monitor?.Dispose(); monitor=null;
         lock(sync)
         {

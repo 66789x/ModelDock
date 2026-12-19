@@ -276,8 +276,12 @@ public sealed partial class WorkloadController
         prompt.IsReadOnly=locked;
         chooseFiles.IsEnabled=!locked && files.Count<PromptFiles.MaxFiles;
         chooseFiles.ToolTip="Ctrl + O 选择，或 Ctrl + V 粘贴文件。最多 6 个文件，共 10 万字符。\n文本和代码最大 1 MiB，DOCX、XLSX、PPTX 最大 8 MiB，仅提取正文。";
-        attach.IsEnabled=!locked && last.Ready && active!=null && active.Vision!="off" && caps?.Vision!=false && imageUri==null;
-        attach.ToolTip=imageUri!=null?"已附一张图片，移除后可更换":attach.IsEnabled?"添加 JPG、PNG 或 WebP 图片，最大 16 MiB。可用 Ctrl + V 粘贴截图。":"请先启动支持图片的模型并开启图片理解";
+        bool? images=last.ImagesEnabled??caps?.Vision;
+        attach.IsEnabled=!locked && last.Ready && active!=null && active.Vision!="off" && images!=false && imageUri==null;
+        ToolTipService.SetShowOnDisabled(attach,true);
+        attach.ToolTip=imageUri!=null?"已附一张图片，移除后可更换":attach.IsEnabled?
+            $"图片理解 · {ModelCapabilities.VisionName(active!.Vision)}。添加 JPG、PNG 或 WebP 图片，最大 16 MiB。可按 Ctrl + V 粘贴截图。":
+            images==false?"服务报告当前不接收图片。请检查视觉附件和运行设置后重载模型。":"请先启动支持图片的模型并开启图片理解。";
         voice.IsEnabled=transcribing || !locked && voiceInput!=null && benchStop==null;
         if(voice.Tag as bool?!=transcribing)
         {
