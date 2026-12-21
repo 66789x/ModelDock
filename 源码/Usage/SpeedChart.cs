@@ -76,7 +76,7 @@ public partial class Shell
 
     void DisplayChart(SpeedPlot data){
         Graph.Display(data);
-        ChartLabel.Text=data.Period==SpeedPeriod.Today?"今日峰值":"峰值";
+        ChartLabel.Text=data.Period==SpeedPeriod.Today?"今日输出峰值":"输出峰值";
         ChartValue.Text=data.Peak is {} p?SpeedPlot.Rate(p):"—";
         ChartTime.Text=data.Peak is {} point?"·   "+data.Stamp(point.At):"";
         PeakDot.Visibility=data.Peak!=null?Visibility.Visible:Visibility.Collapsed;

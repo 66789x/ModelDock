@@ -22,7 +22,7 @@ public sealed partial class WorkloadController
             p.Answer.Visibility=Visibility.Visible;
             p.Note.Text=metrics;
             p.Tick(80,2,null);p.Finish(null);FormatReply(p);
-            archive.Add((question,"qwen4",answer));
+            archive.Add(new(question,"qwen4",answer,[],new("user",question)));
         }
         Turn("缓存命中率怎么算？","缓存命中率 = 命中缓存的输入 token 数 ÷ 全部输入 token 数。","输出 24 token    ·    首 token 0.21 秒    ·    耗时 0.36 秒");
         Turn("假设我开了四路并发，同一个时段总共输入 8,192 个 token，其中 6,144 个命中缓存。\n我想知道这组的命中率，还需要重新处理多少个 token？",
@@ -75,7 +75,7 @@ public sealed partial class WorkloadController
            !rendered.Children.OfType<RichTextBox>().Any() || rendered.Children.OfType<Border>().Count()<2)
             throw new Exception("markdown structure");
         if(FormatMarkdown(new string('*',90001))!=null)throw new Exception("markdown size guard");
-        archive.Add(("text","model",panel.Answer.Text)); RefreshChat();
+        archive.Add(new("text","model",panel.Answer.Text,[],new("user","text"))); RefreshChat();
         Console.WriteLine("PASS  bounded markdown, table and code structure");
     }
     internal void ChatOfflineExample()

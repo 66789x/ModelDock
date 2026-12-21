@@ -96,6 +96,10 @@ public partial class Shell
         RecordSpeed(new("空闲",true,0,999),at);
         RecordSpeed(new("监控中断",false,700),at);
         RecordSpeed(new("读取输入",true,null,888),at);
+        check(EngineTelemetry.OutputSpeed("reading",2800,[new(0,"读取中",32000,0,65536,2800)])==0 &&
+            EngineTelemetry.OutputSpeed("generating",2800,[new(0,"读取中",32000,0,65536,2800)])==0 &&
+            EngineTelemetry.OutputSpeed("generating",125,[new(0,"读取中",32000,0,65536,2800),
+                new(1,"回答中",300,87,65536,125)])==125,"prefill samples never create an output peak");
         check(speeds.Window(at.AddMinutes(-1),at).Length==0,"idle, unavailable and cached previous rates do not create peaks");
         RecordShortReply(new(50,0,24,360,300,100,640,"stop"),at);
         RecordSpeed(new("生成中",true,75),at.AddSeconds(5));

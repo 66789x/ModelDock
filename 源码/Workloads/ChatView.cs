@@ -26,7 +26,7 @@ public sealed partial class WorkloadController
     ComboBox effort=null!;
     ScrollViewer messages=null!;
     StackPanel stream=null!;
-    string? imageUri, requestId, lastEffort, convoKey;
+    string? imageUri, requestId, lastEffort;
     bool responding, requested;
     WorkloadCaps? caps;
     internal WorkloadCaps? Capabilities=>caps;
@@ -42,18 +42,20 @@ public sealed partial class WorkloadController
     bool pinToEnd=true;
     string? imageName;
     BitmapSource? imageThumb;
-    readonly List<(string Question,string Name,string Answer)> archive=new();
+    bool promptUpdatePending;
 
     void InitChat()
     {
-        var page=Put(chat,Gap(Layout(null,new double[]{36,15,0,12,-1,27}),28,22,28,18));
-        var top=Put(page,Layout(new double[]{-1,-1,0,-1,-1,-1}));
-        Put(top,Label("模型对话",23,Ink,true));
-        liveDot=Put(top,Gap(new Border{Width=7,Height=7,CornerRadius=new CornerRadius(4)},21,1,8),1);
-        chatSubtitle=Put(top,Gap(Label("",13,Body),0,0,12),2);
-        copyChat=Put(top,Mini("copy","复制对话",CopyAll),3);
-        fresh=Put(top,Gap(Mini("clear","清空",ConfirmClear),9,0,14),4);
-        openRun=Put(top,Btn("运行配置",()=>GoRun?.Invoke(),null,98),5);
+        var layout=Put(chat,Gap(Layout(new double[]{0,0}),28,22,28,18));
+        var page=Put(layout,Layout(null,new double[]{36,15,0,12,-1,27}),1);
+        var top=Put(page,Layout(new double[]{-1,-1,-1,0,-1,-1,-1}));
+        InitChatHistory(layout,top);
+        Put(top,Label("模型对话",23,Ink,true),1);
+        liveDot=Put(top,Gap(new Border{Width=7,Height=7,CornerRadius=new CornerRadius(4)},15,1,8),2);
+        chatSubtitle=Put(top,Gap(Label("",13,Body),0,0,12),3);
+        copyChat=Put(top,Mini("copy","复制对话",CopyAll),4);
+        fresh=Put(top,Gap(Mini("clear","清空",()=>_=ConfirmClearAsync()),9,0,14),5);
+        openRun=Put(top,Btn("运行配置",()=>GoRun?.Invoke(),null,98),6);
 
         var transcript=new Grid();
         messages=Put(transcript,new ScrollViewer
@@ -97,17 +99,37 @@ public sealed partial class WorkloadController
         cue.VerticalAlignment=VerticalAlignment.Top;cue.IsHitTestVisible=false;
         prompt.TextChanged+=(_,_)=>
         {
-            cue.Visibility=prompt.Text.Length==0?Visibility.Visible:Visibility.Collapsed;
-            if(send!=null)UpdateSend();
+            if(promptUpdatePending)return;
+            promptUpdatePending=true;
+            _=prompt.Dispatcher.InvokeAsync(()=>
+            {
+                promptUpdatePending=false;
+                cue.Visibility=prompt.Text.Length==0?Visibility.Visible:Visibility.Collapsed;
+                if(send!=null)UpdateSend();
+            },DispatcherPriority.Background);
         };
+        DataObject.AddPastingHandler(prompt,PasteIntoPrompt);
+        CommandManager.AddPreviewCanExecuteHandler(prompt,(_,e)=>
+        {
+            if(e.Command!=ApplicationCommands.Paste)return;
+            e.CanExecute=!EditingLocked;
+            e.Handled=true;
+        });
+        TextComposition? compositionInProgress=null;
+        TextCompositionManager.AddPreviewTextInputStartHandler(prompt,(_,e)=>compositionInProgress=e.TextComposition);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(prompt,(_,e)=>compositionInProgress=e.TextComposition);
+        TextCompositionManager.AddPreviewTextInputHandler(prompt,(_,e)=>
+        {
+            if(e.TextComposition==compositionInProgress)compositionInProgress=null;
+        });
         prompt.GotKeyboardFocus+=(_,_)=>composer.BorderBrush=Accent;
-        prompt.LostKeyboardFocus+=(_,_)=>composer.ClearValue(Border.BorderBrushProperty);
+        prompt.LostKeyboardFocus+=(_,_)=>{compositionInProgress=null;composer.ClearValue(Border.BorderBrushProperty);};
         prompt.PreviewKeyDown+=(_,args)=>
         {
-            if(args.Key==Key.Enter && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control)
+            if(args.Key==Key.Enter && compositionInProgress==null && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control)
             {
                 args.Handled=true;
-                if(!args.IsRepeat && chatStop==null && send.IsEnabled)_=SendAsync();
+                if(!args.IsRepeat && chatStop==null)_=SendAsync();
             }
         };
         var controls=Put(footer,Layout(new double[]{0,-1,-1}),0,2);
@@ -132,6 +154,7 @@ public sealed partial class WorkloadController
         chatStatus=Put(page,Gap(Label("",12,Muted),3,6,4),0,5);
         chatStatus.SetBinding(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){Source=chatStatus});
         ResetChat();
+        _=LoadConversationListAsync();
     }
 
     FrameworkElement Welcome()
@@ -174,21 +197,13 @@ public sealed partial class WorkloadController
         try {Clipboard.SetText(value);chatStatus.Text=success;}
         catch {chatStatus.Text="剪贴板忙，请稍后重试。";}
     }
-    void CopyAll()=>CopyText(string.Join("\n\n",archive.Select(x=>$"我\n{x.Question}\n\n{x.Name}\n{x.Answer}")),"已复制文字对话，不含附件正文、图片和思考过程。");
-    void ConfirmClear()
-    {
-        if(EditingLocked)return;
-        if((HasConversation || HasDraft) &&
-            MessageBox.Show(Window.GetWindow(chat),"清空当前对话、草稿和附件？","清空对话",MessageBoxButton.OKCancel,
-                MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
-        ResetChat(); RefreshChat();prompt.Focus();
-    }
-
+    void CopyAll()=>CopyText(string.Join("\n\n",archive.Select(x=>$"我\n{x.DisplayQuestion}\n\n{x.Name}\n{x.Answer}")),"已复制文字对话，不含附件正文、图片和思考过程。");
     void ResetChat()
     {
+        conversation=null;
         turns.Clear(); archive.Clear(); stream.Children.Clear();files.Clear();SetImage(null,null,null);
         requestId=null;pinToEnd=true;intro.Visibility=Visibility.Visible;follow.Visibility=Visibility.Collapsed;
-        chatStatus.Text="对话仅保存在本次会话中";
+        chatStatus.Text="";
         prompt.Clear();
         prompt.IsUndoEnabled=false; prompt.IsUndoEnabled=true;
     }
@@ -252,21 +267,6 @@ public sealed partial class WorkloadController
         bool ready=active!=null && last.Ready;
         if (ready && active is { } plan)
         {
-            string key=plan.Model.Path + "|" + plan.Alias;
-            if (convoKey!=key && chatStop==null)
-            {
-                if(convoKey!=null)
-                {
-                    turns.Clear();
-                    if(stream.Children.Count>0)
-                    {
-                        var divider=Gap(Label("已切换模型，以下开始新对话",12,Muted),0,12,0,16);
-                        divider.HorizontalAlignment=HorizontalAlignment.Center;
-                        stream.Children.Add(divider);
-                    }
-                }
-                convoKey=key;lastEffort=null;
-            }
             chatSubtitle.Text=$"{plan.Alias}    /    {plan.Engine.Kind} {plan.Engine.Version}    /    {plan.ContextK}K";
             welcome.Text="向 "+plan.Alias+" 提问";
             identity.Text=plan.Model.Name.Equals(plan.Alias,StringComparison.OrdinalIgnoreCase)?$"{plan.Engine.Kind}   /   {plan.ContextK}K 上下文":plan.Model.Name;
@@ -293,10 +293,12 @@ public sealed partial class WorkloadController
             System.Windows.Automation.AutomationProperties.SetName(send,busy?"停止":"发送");
         }
         copyChat.IsEnabled=archive.Count>0;
-        send.ToolTip=busy?"停止请求并恢复草稿":!ready?"请先启动本地模型":benchStop!=null?"测速进行中":"Enter 发送";
+        var mismatch=ready&&!ConversationMatches();
+        send.ToolTip=busy?"停止请求并恢复草稿":!ready?"请先启动本地模型":mismatch?ConversationHint:benchStop!=null?"测速进行中":"Enter 发送";
         UpdateSend();
         effort.IsEnabled=ready&&!busy&&levels.Length>1;
         UpdateInputs();
+        historyList.IsEnabled=newConversation.IsEnabled=!EditingLocked;
         reply.Visibility=CanAnswerNow ? Visibility.Visible : Visibility.Collapsed;
         openRun.Content=ready?"运行配置":"选择模型";
     }
@@ -304,7 +306,7 @@ public sealed partial class WorkloadController
     void UpdateSend()
     {
         bool content=imageUri!=null || files.Count>0 || !string.IsNullOrWhiteSpace(prompt.Text);
-        send.IsEnabled=chatStop!=null || (!EditingLocked && benchStop==null && active!=null && last.Ready && content);
+        send.IsEnabled=chatStop!=null || (!EditingLocked && benchStop==null && active!=null && last.Ready && ConversationMatches() && content);
     }
 
     void SetImage(string? url,string? name,BitmapSource? thumbnail)
@@ -361,7 +363,7 @@ public sealed partial class WorkloadController
             VerticalAlignment=VerticalAlignment.Top,Child=icon,Background=user?Sky:Ocean,ToolTip=user?"我":"本地模型"};
     }
 
-    void AddQuestion(string text)
+    void AddQuestion(string text,string? savedAttachments=null)
     {
         intro.Visibility=Visibility.Collapsed;
         var row=Layout(new double[]{35,0,45});
@@ -369,7 +371,11 @@ public sealed partial class WorkloadController
         row.Background=Brushes.Transparent;
         row.Margin=new Thickness(54,0,0,15);
         var bubble=new StackPanel();
-        if(files.Count>0)
+        if(savedAttachments!=null)
+        {
+            if(savedAttachments.Length>0)bubble.Children.Add(Gap(Label(savedAttachments,12,Accent),0,0,0,8));
+        }
+        else if(files.Count>0)
         {
             var tags=Gap(new WrapPanel{MaxWidth=590,HorizontalAlignment=HorizontalAlignment.Left},0,0,0,2);
             foreach(var file in files)
@@ -386,7 +392,7 @@ public sealed partial class WorkloadController
             }
             bubble.Children.Add(tags);
         }
-        if(imageThumb is { } picture)
+        if(savedAttachments==null && imageThumb is { } picture)
         {
             string? name=imageName;
             var image=Btn("",()=>PreviewImage(picture,name));image.Padding=new Thickness(0);image.Height=double.NaN;
@@ -395,7 +401,7 @@ public sealed partial class WorkloadController
             image.ToolTip="查看图片  "+name;
             bubble.Children.Add(Gap(image,0,0,0,8));
         }
-        else if(imageName!=null)bubble.Children.Add(Gap(Label(imageName,12,Accent),0,0,0,8));
+        else if(savedAttachments==null && imageName!=null)bubble.Children.Add(Gap(Label(imageName,12,Accent),0,0,0,8));
         var body=Transcript(text,Ink);
         body.FontSize=14;
         bubble.Children.Add(body);
@@ -453,6 +459,7 @@ public sealed partial class WorkloadController
     async Task SendAsync()
     {
         if (Busy || active is not { } plan || !last.Ready || EditingLocked) return;
+        if(!ConversationMatches()){chatStatus.Text=ConversationHint;return;}
         string input=prompt.Text.Trim();
         if (input.Length==0 && imageUri==null && files.Count==0) { chatStatus.Text="输入消息后再发送。";prompt.Focus();return; }
         if (input.Length==0) input=files.Count==0?"请描述图片内容。":imageUri==null?"请总结附件的主要内容。":"请结合图片，总结附件的主要内容。";
@@ -560,10 +567,11 @@ public sealed partial class WorkloadController
             else
             {
                 turns.Add(turn);turns.Add(new("assistant",answer.Text));
-                var summary=string.Join("",files.Select(f=>"〔"+f.Name+"〕\n"))+input;
-                archive.Add((summary,plan.Alias,answer.Text));
+                var attachments=files.Select(f=>f.Name).Concat(imageName is {} name?[name]:Array.Empty<string>()).ToArray();
+                archive.Add(new(input,plan.Alias,answer.Text,attachments,turn));
                 prompt.Clear();files.Clear();SetImage(null,null,null);
-                chatStatus.Text="本次对话已完成 "+turns.Count/2+" 轮";
+                ticker.Stop();
+                await SaveConversationAsync(plan,input);
             }
             foot.Text=string.Join("    ·    ",parts);
         }

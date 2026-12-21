@@ -101,6 +101,8 @@ public sealed partial class WorkloadController
         CheckCase(!send.IsEnabled && !HasDraft,"empty drafts cannot send");
         var textData=new DataObject(DataFormats.UnicodeText,"普通文字");
         CheckCase(!PasteAttachment(textData),"ordinary paste stays with the editor");
+        textData.SetData(DataFormats.FileDrop,new[]{PathOf("数据.csv")});
+        CheckCase(!PasteAttachment(textData)&&filesStop==null,"dictation text takes priority over a secondary file format");
         var bitmap=BitmapSource.Create(18,14,96,96,PixelFormats.Bgr32,null,new byte[18*14*4],18*4);
         bitmap.Freeze();
         var data=new DataObject(DataFormats.Bitmap,bitmap,false);
@@ -199,6 +201,23 @@ public sealed partial class WorkloadController
         CheckCase(turns.Count==2 && turns[1].Text=="九月下载量环比增长 37.5%。" && !HasDraft && HasConversation && !Busy && !CanAnswerNow,
             "complete response commits answer without reasoning and clears attachments");
         render("answered",1166,821);
+        var saved=conversation??throw new Exception("completed conversation was not saved");
+        var savedTurns=turns.ToArray();
+        CheckCase(File.Exists(ConversationPath(saved.Id))&&conversations.Count==1,"completed reply is listed and saved locally");
+        NewConversation();
+        CheckCase(turns.Count==0&&conversations.Count==1,"new chat leaves completed history intact");
+        var reopened=new WorkloadController(Path.GetDirectoryName(conversationFolder)!);
+        reopened.InitChat();
+        await WaitFor(()=>reopened.conversations.Count==1);
+        CheckCase(await reopened.OpenConversationAsync(saved)&&reopened.turns.SequenceEqual(savedTurns)&&
+            reopened.turns[0].Text.Contains("def percent"),"a fresh controller restores messages and extracted attachments");
+        CheckCase(await OpenConversationAsync(saved),"sidebar session can be resumed");
+        SelectConversation(saved);
+        render("history",1166,821);
+        var bad=saved with{Id=Guid.NewGuid()};
+        await File.WriteAllTextAsync(ConversationPath(bad.Id),System.Text.Json.JsonSerializer.Serialize(bad)+"\n[]",ct);
+        CheckCase(!await OpenConversationAsync(bad)&&conversation==saved&&turns.SequenceEqual(savedTurns),
+            "invalid saved messages leave the current conversation open");
         await AddFilesAsync(new[]{PathOf("note.docx")});
         prompt.Text="继续";
         var canceled=SendAsync();

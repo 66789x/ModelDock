@@ -32,7 +32,7 @@ public sealed partial class WorkloadController : IWorkloads
     RunPlan? active;
     Snapshot last = new("未启动");
     CancellationTokenSource? chatStop, benchStop;
-    public bool Busy => chatStop!=null || benchStop!=null || voiceStop!=null || filesStop!=null;
+    public bool Busy => chatStop!=null || benchStop!=null || voiceStop!=null || filesStop!=null || historyBusy;
     public bool CanAnswerNow => chatStop!=null && active!=null && responding && !requested && requestId!=null && last.AnswerNow;
     public string? ChatRequestId => chatStop!=null ? requestId : null;
     public void AnswerNow() => _=AnswerAsync();
@@ -40,6 +40,7 @@ public sealed partial class WorkloadController : IWorkloads
     public WorkloadController(string dataDir)
     {
         historyFolder = Path.Combine(dataDir,"性能记录");
+        conversationFolder = Path.Combine(dataDir,"对话记录");
         TextElement.SetFontFamily(chat,UiFont);
         TextElement.SetFontFamily(bench,UiFont);
         // Neither scan historical reports nor construct hidden pages during desktop startup.
@@ -85,6 +86,7 @@ public sealed partial class WorkloadController : IWorkloads
         {
             "copy"=>"M9 8 H19 Q21 8 21 10 V20 Q21 22 19 22 H9 Q7 22 7 20 V10 Q7 8 9 8 M4 17 Q2 17 2 15 V4 Q2 2 4 2 H14 Q16 2 16 5",
             "new"=>"M4 12 H20 M12 4 V20",
+            "history"=>"M4 4 H20 V20 H4 Z M9 4 V20 M12 8 H17 M12 12 H17 M12 16 H17",
             "clear"=>"M3 6 H21 M9 6 V3 H15 V6 M5 6 L6 20 Q6 21 8 21 H16 Q18 21 18 20 L19 6 M10 10 V17 M14 10 V17",
             "file"=>"M20 12 L11 21 A6 6 0 0 1 2.5 12.5 L12 3 A4 4 0 0 1 17.7 8.7 L8.2 18.2 A2 2 0 0 1 5.4 15.4 L14.6 6.2",
             "sheet"=>"M3 4 H21 V20 H3 Z M3 10 H21 M3 15 H21 M9 10 V20 M15 10 V20",

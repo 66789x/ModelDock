@@ -278,7 +278,7 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         bool validRows=rows.ValueKind==JsonValueKind.Array && rows.GetArrayLength()>0;
         if(running==0 && (state!="idle" || (!strata && (active!=0 || !validRows))))running=null;
         if(capacity>0 && running>capacity) running=capacity;
-        double? speed=state switch { "idle" or "reading"=>0,"generating"=>Num(live,"tok_s"),_=>null };
+        double? speed=OutputSpeed(state,Num(live,"tok_s"),slots);
         double? inputSpeed=Num(live,"prefill_tok_s_mean");
         if(inputSpeed==null && Num(prior,"prompt_ms") is double ms && ms>0 && Num(prior,"prompt_tokens") is double prompt)
             inputSpeed=(prompt-(Num(prior,"reused")??0))*1000/ms;
@@ -288,6 +288,16 @@ internal sealed class EngineTelemetry(RunPlan plan,EngineJob job,Action<string> 
         return new(label,state is not ("loading" or "unloaded" or "starting"),speed,Num(prior,"decode_tok_s"),running,capacity,
             queue,first,inputSpeed,slots.ToArray(),state=="loading"?Percent(Get(live,"load")):null,answerNow,meter.FromJson(root))
             {ReportedContext=Int(Get(root,"engine"),"max_context")??contextReported,ImagesEnabled=imagesReported};
+    }
+
+    // A live rate belongs on the output chart only when a slot has actually
+    // produced tokens. Basalt's metrics and slots can straddle a phase change.
+    internal static double? OutputSpeed(string? state,double? decodeRate,IReadOnlyList<Slot> slots)
+    {
+        if(state is "idle" or "reading" or "prefill")return 0;
+        if(state!="generating")return null;
+        if(!slots.Any(slot=>slot.Generated>0 && slot.Stage!="读取中"))return 0;
+        return decodeRate is >=0 and double rate && double.IsFinite(rate)?rate:null;
     }
 
     readonly Dictionary<int,Queue<(long Time,int TaskId,int Count)>> windows=new();

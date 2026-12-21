@@ -155,9 +155,9 @@
           <Grid>
            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="114"/></Grid.ColumnDefinitions>
            <StackPanel Name="ChartSummary" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
-            ToolTip="各时段保留最高生成速度。没有实时采样的短请求可用单次均速补点。空白表示没有生成记录，灰色区域为今天尚未到达的时段。移动鼠标查看详情。">
+            ToolTip="各时段保留最高输出速度，含模型生成的思考和正文。输入读取速度单独显示。短请求可用单次均速补点。">
             <Ellipse Name="PeakDot" Width="8" Height="8" Margin="0,0,7,0" Fill="#DD8B25"/>
-            <TextBlock Name="ChartLabel" Style="{StaticResource MutedText}" Text="峰值"/>
+            <TextBlock Name="ChartLabel" Style="{StaticResource MutedText}" Text="输出峰值"/>
             <TextBlock Name="ChartValue" Margin="9,0,0,0" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#056D61" Typography.NumeralAlignment="Tabular"/>
             <TextBlock Name="ChartTime" Style="{StaticResource MutedText}" Margin="9,0,0,0" Typography.NumeralAlignment="Tabular"/>
            </StackPanel>

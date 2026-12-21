@@ -11,7 +11,7 @@
   <UseWindowsForms>true</UseWindowsForms>
   <ApplicationManifest>app.manifest</ApplicationManifest>
   <ApplicationIcon>ModelDock.ico</ApplicationIcon>
-  <Version>1.6.4</Version>
+  <Version>1.6.5</Version>
   <DefineConstants Condition="'$(IntegrationTests)'=='true'">$(DefineConstants);INTEGRATION_TESTS</DefineConstants>
   <DebugType>none</DebugType>
   <NuGetAudit>false</NuGetAudit>

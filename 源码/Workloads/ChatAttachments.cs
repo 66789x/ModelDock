@@ -28,7 +28,7 @@ public sealed partial class WorkloadController
     }
     public bool HasDraft => (prompt?.Text.Length??0)>0 || files.Count>0 || imageUri!=null || filesStop!=null || voiceStop!=null;
     public bool HasConversation => stream?.Children.Count>0;
-    bool EditingLocked => chatStop!=null || filesStop!=null || voiceStop!=null;
+    bool EditingLocked => chatStop!=null || filesStop!=null || voiceStop!=null || historyBusy;
     static bool IsImage(string path)=>Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp";
     static string LengthLabel(long bytes)=>bytes>=1048576?$"{bytes/1048576d:0.#} MiB":bytes>=1024?$"{bytes/1024d:0.#} KiB":bytes+" B";
 
@@ -54,14 +54,6 @@ public sealed partial class WorkloadController
             {e.Handled=true;_=PickFilesAsync(false);}
             if(e.Key==Key.M && Keyboard.Modifiers==(ModifierKeys.Control|ModifierKeys.Shift) && voice.IsEnabled)
             {e.Handled=true;_=ListenAsync();}
-            if(e.Key==Key.V && Keyboard.Modifiers==ModifierKeys.Control && prompt.IsKeyboardFocusWithin)
-            {
-                try
-                {
-                    if(Clipboard.GetDataObject() is { } data)e.Handled=PasteAttachment(data);
-                }
-                catch {e.Handled=true;chatStatus.Text="无法读取剪贴板，请稍后重试。";}
-            }
         };
         chat.AllowDrop=true;
         chat.PreviewDragOver+=(_,e)=>
@@ -78,8 +70,23 @@ public sealed partial class WorkloadController
         };
     }
 
+    void PasteIntoPrompt(object sender,DataObjectPastingEventArgs e)
+    {
+        try
+        {
+            if(!PasteAttachment(e.SourceDataObject))return;
+            e.CancelCommand();
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
+        {
+            e.CancelCommand();
+            chatStatus.Text="无法读取剪贴板，请稍后重试。";
+        }
+    }
+
     bool PasteAttachment(IDataObject data)
     {
+        if(data.GetDataPresent(DataFormats.UnicodeText,false) || data.GetDataPresent(DataFormats.Text,false))return false;
         if(data.GetDataPresent(DataFormats.FileDrop,false) && data.GetData(DataFormats.FileDrop,false) is string[] paths)
         {
             _=AddFilesAsync(paths);
